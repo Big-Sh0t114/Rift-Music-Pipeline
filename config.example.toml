@@ -12,6 +12,8 @@ profile = "operator"
 [separation]
 vocals_model = "mel_band_roformer_vocals_becruily.ckpt"
 backing_model = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
+# Optional. Enable before running prepare --component audio.
+# backing_refinement_model = "UVR_MDXNET_KARA_2.onnx"
 clean_model = "UVR-DeEcho-DeReverb.pth"
 
 [rift]
@@ -21,7 +23,8 @@ backing_checkpoint = ""
 backing_speaker = ""
 key_shift = 0
 backing_key_shift = 0
-# Deliberately lock both voices to one song-wide octave: -12, 0 (automatic/default), or +12.
+# Song pitch plan: 0 (automatic), +/-12 retained octaves, or +/-5 vocal
+# inference shifts with pitch restored before mixing.
 song_octave_shift = 0
 infer_steps = 38
 ds_cfg_strength = 0.1
@@ -37,14 +40,15 @@ timbre_slicing = true
 # worker-side virtual lift is available. Formant alignment can be enabled alone.
 domain_alignment = true
 domain_formants = true
-# Allow evidence-based octave changes in adaptive phrase processing. This is separate
-# from song_octave_shift, which applies one exact lock to both voices.
+# Allow evidence-based octave changes for phrases and whole-song interval selection.
 allow_octave_jump = false
 # Opt in to CPU-only, QA-only singer-register comparisons on eligible automatic leads.
 # Preparing models is explicit: python scripts/manage.py prepare-octave-probe
 octave_probe = false
 # Acoustic labels that guide probe ordering; this does not identify a singer.
 octave_probe_target_voice = "unknown"
+# Optional target acoustic label for the automatic whole-song comparison.
+song_octave_target_voice = "unknown"
 # Optional speaker-specific MIDI percentiles [P10, median, P90].
 lead_pitch_range = []
 backing_pitch_range = []

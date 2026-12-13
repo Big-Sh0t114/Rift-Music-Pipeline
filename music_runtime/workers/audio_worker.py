@@ -8,10 +8,19 @@ import json
 import os
 import re
 import sys
+import tempfile
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .vocal_split import (
+        BACKING_REFINEMENT_MODEL, BACKING_REFINEMENT_SHA256, BACKING_REFINEMENT_VERSION, lead_gaps, refine_vocal_split,
+    )
+else:
+    from vocal_split import (
+        BACKING_REFINEMENT_MODEL, BACKING_REFINEMENT_SHA256, BACKING_REFINEMENT_VERSION, lead_gaps, refine_vocal_split,
+    )
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_AUDIO_BYTES = 512 * 1024 * 1024
@@ -32,6 +41,11 @@ _MODEL_LOADERS = {
         "MDXC",
         "Roformer Model: Mel-Roformer-Karaoke-Aufr33-Viperx",
         "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956_config.yaml",
+    ),
+    BACKING_REFINEMENT_MODEL: (
+        "MDX",
+        "MDX-Net Model: UVR-MDX-NET Karaoke 2",
+        None,
     ),
     DEECHO_DEREVERB_MODEL: (
         "VR",
@@ -152,6 +166,8 @@ class _Audio:
                 model_digest = digest.lower()
         if model_path is None:
             raise ValueError("The requested model was not prepared.")
+        if model == BACKING_REFINEMENT_MODEL and model_digest != BACKING_REFINEMENT_SHA256:
+            raise ValueError("The backing refinement model does not match the pinned weights.")
         if not {"vr_model_data.json", "mdx_model_data.json"}.issubset(verified_assets):
             raise ValueError("The pinned local model metadata is missing.")
         loader = _MODEL_LOADERS.get(model)
@@ -243,15 +259,17 @@ class _Audio:
             pass
         from audio_separator.separator import Separator
 
+        is_mdx = _MODEL_LOADERS[model][0] == "MDX"
         self.separator = Separator(
             output_dir=str(output_dir),
             model_file_dir=str(self.model_cache),
             output_format="WAV",
             output_single_stem=None,
             use_soundfile=True,
-            normalization_threshold=0.9,
+            normalization_threshold=0.99 if is_mdx else 0.9,
             sample_rate=44100,
-            mdx_params={"segment_size": 256, "batch_size": 1, "overlap": 8},
+            mdx_params={"segment_size": 256, "batch_size": 1, "overlap": 0.25,
+                        "hop_length": 1024, "enable_denoise": False},
         )
         # audio-separator 0.47.1's default model loader downloads its supported
         # model index, model weights/configs, and VR/MDX metadata on demand.
@@ -265,8 +283,11 @@ class _Audio:
             import torch
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA is unavailable in the selected audio environment.")
-        elif self.device == "cpu":
+        if self.device == "cpu":
             self.separator.torch_device = self.separator.torch_device_cpu
+        if self.device == "cpu" or is_mdx:
+            # The optional MDX pass uses ONNX CPU on both audio envs.
+            # This is independent of Torch CUDA used by the other separators.
             self.separator.onnx_execution_provider = ["CPUExecutionProvider"]
         self.separator.load_model(model_filename=model)
         self.model = model
@@ -317,11 +338,17 @@ class _Audio:
         return mapping, list(mapping.values())
 
     def separate(self, request: dict[str, Any]) -> dict[str, Any]:
-        if set(request) != {"cmd", "input", "output_dir", "kind", "model"}:
+        if set(request) - {"refinement_model"} != {"cmd", "input", "output_dir", "kind", "model"}:
             raise ValueError("Invalid separator request fields.")
         kind = request["kind"]
         if kind not in {"vocals", "backing", "clean"}:
             raise ValueError("Invalid separator output kind.")
+        model = str(request["model"])
+        if "refinement_model" in request and (
+            kind != "backing" or request["refinement_model"] != BACKING_REFINEMENT_MODEL
+            or model == BACKING_REFINEMENT_MODEL
+        ):
+            raise ValueError("Invalid backing refinement model or stage.")
         source = _inside(Path(str(request["input"])), self.runtime_dir)
         if not source.is_file() or source.stat().st_size > MAX_AUDIO_BYTES:
             raise ValueError("Input audio is missing or too large.")
@@ -334,7 +361,36 @@ class _Audio:
         output = raw_output.resolve(strict=True)
         if self.model_cache is None:
             raise RuntimeError("Separator is not initialized.")
-        self._load_model(str(request["model"]), output)
+        if "refinement_model" not in request:
+            return {"stems": self._separate_model(source, output, kind, model)}
+
+        stems = {role: output / f"{role}.wav" for role in ("lead", "backing")}
+        if any(p.exists() for p in stems.values()):
+            raise ValueError("A named stem already exists in this job directory.")
+        with tempfile.TemporaryDirectory(prefix="split-", dir=output) as folder:
+            primary, alternate, combined = (Path(folder) / name for name in ("primary", "alternate", "combined"))
+            primary.mkdir()
+            original = self._separate_model(source, primary, kind, model)
+            gaps = lead_gaps(source, Path(original["lead"]), Path(original["backing"]))
+            regions = []
+            if gaps is not None:
+                alternate.mkdir()
+                combined.mkdir()
+                candidate = self._separate_model(source, alternate, kind, BACKING_REFINEMENT_MODEL)
+                regions = refine_vocal_split(source, original, candidate, gaps, combined)
+            selected = combined if regions else primary
+            for destination in stems.values():
+                os.replace(selected / destination.name, destination)
+        (output / "split-refinement.json").write_text(json.dumps({
+            "version": BACKING_REFINEMENT_VERSION,
+            "model": BACKING_REFINEMENT_MODEL,
+            "candidate_evaluated": gaps is not None,
+            "regions_seconds": regions,
+        }), encoding="utf-8")
+        return {"stems": {role: str(path) for role, path in stems.items()}}
+
+    def _separate_model(self, source: Path, output: Path, kind: str, model: str) -> dict[str, str]:
+        self._load_model(model, output)
         # Avoid output collisions across repeated stages while keeping every
         # resulting file inside the caller's output folder.
         self.separator.output_dir = str(output)
@@ -376,7 +432,7 @@ class _Audio:
         for path in paths:
             if path.exists() and path.name.casefold() not in {f"{name}.wav" for name in expected_names}:
                 path.unlink(missing_ok=True)
-        return {"stems": result}
+        return result
 
 
 def _response(protocol_stdout, payload: dict[str, Any]) -> None:

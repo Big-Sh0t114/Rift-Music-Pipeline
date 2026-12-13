@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -46,6 +47,18 @@ def resolve_ffmpeg(explicit: Path | str | None = None) -> str:
     if found:
         return found
     raise AudioError("FFmpeg is unavailable; configure a static or managed FFmpeg executable")
+
+
+def supports_rubberband(ffmpeg: Path) -> bool:
+    try:
+        probe = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-h", "filter=rubberband"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0 and b"Filter rubberband" in probe.stdout
 
 
 def wav_info(path: Path | str) -> dict[str, int | float]:
@@ -162,32 +175,39 @@ async def convert_to_wav(
             pass
 
         executable = resolve_ffmpeg(ffmpeg)
-        process = await asyncio.create_subprocess_exec(
-            executable,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-f",
-            "wav",
-            str(tmp),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=max(1, timeout_seconds))
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            process.kill()
-            await process.wait()
-            raise
-        if process.returncode != 0:
-            raise AudioError("FFmpeg could not decode the selected audio")
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + max(1, timeout_seconds)
+
+        async def decode(loglevel, *args):
+            process = await asyncio.create_subprocess_exec(
+                executable, "-nostdin", "-hide_banner", "-nostats", "-loglevel", loglevel,
+                "-y", "-i", str(source), "-vn", *args,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await asyncio.wait_for(process.communicate(), timeout=max(0, deadline - clock()))
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
+                raise
+            if process.returncode != 0:
+                raise AudioError("FFmpeg could not decode the selected audio")
+            return stderr
+
+        # Lossy decoders can produce samples above full scale. Measure them
+        # before FFmpeg quantizes to PCM16, and attenuate by a single gain.
+        stats = await decode("info", "-af", "astats=reset=0:measure_perchannel=none:measure_overall=Peak_level",
+                             "-f", "null", "-")
+        peak = re.search(rb"Peak level dB:\s*(-?(?:\d+(?:\.\d+)?|inf))", stats)
+        if peak is None:
+            raise AudioError("FFmpeg did not return a decoded audio peak")
+        peak_db = float(peak[1])
+        gain = ("-af", f"volume={-0.5 - peak_db:.6f}dB") if peak_db >= 0 else ()
+        await decode("error", *gain, "-c:a", "pcm_s16le", "-f", "wav", str(tmp))
         await run_blocking(validate_wav, tmp)
         os.replace(tmp, destination)
         return destination

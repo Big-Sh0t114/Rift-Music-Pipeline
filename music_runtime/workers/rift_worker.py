@@ -12,6 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .rift_song_intervals import FOURTH_SHIFTS, SONG_SHIFTS
+else:
+    from rift_song_intervals import FOURTH_SHIFTS, SONG_SHIFTS
+
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_INPUT_BYTES = 512 * 1024 * 1024
@@ -134,24 +139,33 @@ class _Rift:
             "adaptive_quality", "timbre_slicing", "pitch_range", "cfg_rescale", "voice_profile",
             "domain_alignment", "domain_formants", "allow_octave_jump", "domain_ffmpeg", "song_octave_shift",
             "song_detection_backing_manual_shift", "octave_probe", "octave_probe_target_voice",
+            "song_octave_target_voice", "song_fourth_available",
             "octave_probe_asset_state", "octave_probe_asset_fingerprint",
         }
         if not allowed <= set(rift) or set(rift) - allowed - optional:
             raise ValueError("The voice conversion settings are incomplete.")
         song_octave_shift = rift.get("song_octave_shift", 0)
-        if type(song_octave_shift) is not int or song_octave_shift not in {-12, 0, 12}:
-            raise ValueError("The song octave shift must be -12, 0, or 12.")
+        if type(song_octave_shift) is not int or song_octave_shift not in SONG_SHIFTS:
+            raise ValueError("The song shift must be -12, -5, 0, 5, or 12.")
+        if song_octave_shift in FOURTH_SHIFTS and not (
+            rift.get("adaptive_quality") and rift.get("timbre_slicing") and rift.get("song_fourth_available") is True
+        ):
+            raise ValueError("A vocal fourth requires adaptive phrase processing with Rubber Band.")
         backing_manual_shift = rift.get("song_detection_backing_manual_shift", 0)
         if type(backing_manual_shift) is not int or not -24 <= backing_manual_shift <= 24:
             raise ValueError("The backing manual key shift is invalid.")
         if song_octave_shift and int(rift["key_shift"]):
             raise ValueError("A song octave shift cannot be combined with a nonzero manual key shift.")
-        for flag in ("adaptive_quality", "timbre_slicing", "domain_alignment", "domain_formants", "allow_octave_jump"):
+        for flag in ("adaptive_quality", "timbre_slicing", "domain_alignment", "domain_formants", "allow_octave_jump",
+                     "song_fourth_available"):
             if flag in rift and type(rift[flag]) is not bool:
                 raise ValueError(f"The voice conversion setting {flag} must be true or false.")
         if "octave_probe" in rift and type(rift["octave_probe"]) is not bool:
             raise ValueError("The voice conversion setting octave_probe must be true or false.")
-        if rift.get("octave_probe"):
+        song_target = rift.get("song_octave_target_voice", "unknown")
+        if type(song_target) is not str or song_target not in {"unknown", "female", "male"}:
+            raise ValueError("The target acoustic voice label is invalid.")
+        if rift.get("octave_probe") or song_target != "unknown":
             if type(rift.get("octave_probe_target_voice")) is not str or rift["octave_probe_target_voice"] not in {"unknown", "female", "male"}:
                 raise ValueError("The octave probe target voice is invalid.")
             if type(rift.get("octave_probe_asset_state")) is not str or rift["octave_probe_asset_state"] not in {"prepared", "missing", "corrupt", "unavailable"}:
@@ -309,6 +323,10 @@ class _Rift:
                     and bool(rift.get("domain_alignment", True))
                 )
                 adaptive_settings.pop("song_detection_backing_manual_shift", None)
+            if adaptive_settings.get("allow_song_octave_detection") is True:
+                adaptive_settings["_song_octave_trial_preserve_rng"] = self._preserve_probe_rng
+                if song_target != "unknown" and rift.get("octave_probe_asset_state") == "prepared":
+                    adaptive_settings["_song_octave_trial_classify"] = self._classify_octave_probe
             if rift.get("octave_probe") is True and adaptive_settings.get("allow_song_octave_detection") is True:
                 adaptive_settings["octave_probe_target_voice"] = str(rift["octave_probe_target_voice"])
                 adaptive_settings["octave_probe_asset_state"] = str(rift["octave_probe_asset_state"])
@@ -346,11 +364,11 @@ class _Rift:
         temp_song_decision = temp.with_suffix(".song-octave.json")
         song_decision = None
         if role == "lead" and isinstance(report, dict):
-            report_shift = report.get("song_octave_shift")
+            report_shift = report.get("song_inference_shift") or report.get("song_octave_shift")
             if (
                 report.get("song_octave_source") == "automatic"
                 and type(report_shift) is int
-                and report_shift in {-12, 12}
+                and report_shift != 0 and report_shift in SONG_SHIFTS
             ):
                 song_decision = {
                     "song_octave_shift": report_shift,

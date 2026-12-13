@@ -15,9 +15,11 @@ from typing import Any, Awaitable, Callable
 from . import audio
 from .job_store import JobStore, QueueLimitError
 from .settings import PipelineError, SelectionRequired, netease_source_fingerprint
+from .workers.rift_song_intervals import SONG_SHIFTS
+from .workers.vocal_split import BACKING_REFINEMENT_VERSION
 
 
-VOICE_PROCESSING_VERSION = 9
+VOICE_PROCESSING_VERSION = 20
 MAX_SONG_OCTAVE_DECISION_BYTES = 1024
 
 
@@ -71,6 +73,8 @@ def _fingerprint_sections(settings: dict[str, Any]) -> dict[str, Any]:
     if rift.get("octave_probe") is not True:
         rift.pop("octave_probe", None)
         rift.pop("octave_probe_target_voice", None)
+    if rift.get("song_octave_target_voice") == "unknown":
+        rift.pop("song_octave_target_voice")
     sections["rift"] = rift
     return sections
 
@@ -89,6 +93,8 @@ def configured_target_fingerprint(
         },
         "source_fingerprint": configured_source_fingerprint(settings),
     }
+    if settings.get("separation", {}).get("backing_refinement_model"):
+        target["backing_refinement_version"] = BACKING_REFINEMENT_VERSION
     return audio.settings_fingerprint(target)
 
 
@@ -114,22 +120,25 @@ def _atomic_copy(source: Path, destination: Path) -> None:
                 pass
 
 
-def _automatic_song_octave_shift(decision_path: Path) -> int:
-    """Read the worker's tiny automatic-only sidecar for backing conversion."""
+def _automatic_song_octave_shift(decision_path: Path, *, required: bool = False) -> int:
+    """Read a bounded automatic decision or an optional worker sidecar."""
     try:
         if decision_path.stat().st_size > MAX_SONG_OCTAVE_DECISION_BYTES:
-            return 0
+            raise ValueError("Oversized song shift decision")
         with decision_path.open("rb") as source:
             payload = source.read(MAX_SONG_OCTAVE_DECISION_BYTES + 1)
         if len(payload) > MAX_SONG_OCTAVE_DECISION_BYTES:
-            return 0
+            raise ValueError("Oversized song shift decision")
         report = json.loads(payload)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        if isinstance(report, dict) and report.get("song_octave_source") == "automatic":
+            shift = report.get("song_octave_shift")
+            if type(shift) is int and shift in SONG_SHIFTS:
+                return shift
+    except (OSError, ValueError):
+        pass
+    if not required:
         return 0
-    if not isinstance(report, dict) or report.get("song_octave_source") != "automatic":
-        return 0
-    shift = report.get("song_octave_shift")
-    return shift if type(shift) is int and shift in {-12, 12} else 0
+    raise audio.AudioError("The saved automatic song shift is invalid")
 
 
 class MusicPipeline:
@@ -256,6 +265,8 @@ class MusicPipeline:
                 self.provider, "provider_fingerprint", configured_source_fingerprint(self.settings)
             ),
         }
+        if self.settings.get("separation", {}).get("backing_refinement_model"):
+            target["backing_refinement_version"] = BACKING_REFINEMENT_VERSION
         target_fp = audio.settings_fingerprint(target)
         return {"target_fingerprint": target_fp, "target": _json_safe(target)}
 
@@ -358,6 +369,8 @@ class MusicPipeline:
                     for key, path in cached.items():
                         if key in audio_outputs:
                             audio.validate_wav(path, reject_silence=key not in allow_silence)
+                        elif key == "song_octave_decision":
+                            _automatic_song_octave_shift(path, required=True)
                         elif not path.is_file() or path.stat().st_size <= 0:
                             raise audio.AudioError("Cached output is empty")
 
@@ -389,6 +402,8 @@ class MusicPipeline:
             for key, path in normalized.items():
                 if key in audio_outputs:
                     audio.validate_wav(path, reject_silence=key not in allow_silence)
+                elif key == "song_octave_decision":
+                    _automatic_song_octave_shift(path, required=True)
                 elif not path.is_file() or path.stat().st_size <= 0:
                     raise PipelineError("invalid_stage_output", f"The {stage} stage returned an empty file.")
 
@@ -548,7 +563,8 @@ class MusicPipeline:
             self.store.record_artifact(job_id, "download", download_fp, {"source": str(source)})
 
         conversion_fp = self._stage_fingerprint(
-            "converting", {"source": await self._content_fingerprint(source, job_id)}, {"ffmpeg": self.settings.get("ffmpeg_path")}
+            "converting", {"source": await self._content_fingerprint(source, job_id)},
+            {"ffmpeg": self.settings.get("ffmpeg_path"), "pcm_decode_version": 2},
         )
         async def convert_source(attempt_dir: Path) -> dict[str, Path]:
             self.store.update(job_id, status="converting", stage="converting", progress="Converting to WAV")
@@ -586,10 +602,16 @@ class MusicPipeline:
             audio_outputs=("vocals", "instrumental"),
         )
 
+        split_identity = {"model": separation_models.get("backing_model", separation_settings.get("backing_model"))}
+        if refinement := separation_settings.get("backing_refinement_model"):
+            split_identity.update(
+                refinement_model=separation_models.get("backing_refinement_model", refinement),
+                refinement_version=BACKING_REFINEMENT_VERSION,
+            )
         split_fp = self._stage_fingerprint(
             "splitting",
             {"vocals": await self._content_fingerprint(vocals["vocals"], job_id)},
-            {"model": separation_models.get("backing_model", separation_settings.get("backing_model"))},
+            split_identity,
         )
         async def split_backing(attempt_dir: Path) -> dict[str, Path]:
             self.store.update(job_id, status="splitting", stage="splitting", progress="Splitting lead and backing vocals")
@@ -627,7 +649,18 @@ class MusicPipeline:
 
         rift_settings = self.settings.get("rift", {})
         adaptive_quality = rift_settings.get("adaptive_quality", False)
+        automatic_song_eligible = (
+            adaptive_quality
+            and rift_settings.get("timbre_slicing", True)
+            and rift_settings.get("domain_alignment", True)
+            and rift_settings.get("allow_octave_jump", False)
+            and not rift_settings.get("song_octave_shift", 0)
+            and not rift_settings.get("key_shift", 0)
+            and not rift_settings.get("backing_key_shift", 0)
+        )
         voice_outputs = ("lead", "backing", "lead_qa", "backing_qa") if adaptive_quality else ("lead", "backing")
+        if automatic_song_eligible:
+            voice_outputs += ("song_octave_decision",)
         conversion_fp = self._stage_fingerprint(
             "voice_converting",
             await self._content_fingerprints({"lead": clean["lead"], "backing": clean["backing"]}, job_id),
@@ -641,15 +674,7 @@ class MusicPipeline:
             lead_out = attempt_dir / "lead.wav"
             await self.runtime.convert(clean["lead"], lead_out, "lead")
             automatic_song_shift = 0
-            if (
-                adaptive_quality
-                and rift_settings.get("timbre_slicing", True)
-                and rift_settings.get("domain_alignment", True)
-                and rift_settings.get("allow_octave_jump", False)
-                and not rift_settings.get("song_octave_shift", 0)
-                and not rift_settings.get("key_shift", 0)
-                and not rift_settings.get("backing_key_shift", 0)
-            ):
+            if automatic_song_eligible:
                 automatic_song_shift = await audio.run_blocking(
                     _automatic_song_octave_shift, lead_out.with_suffix(".song-octave.json"),
                 )
@@ -666,6 +691,12 @@ class MusicPipeline:
                     # unless a validated lead decision needs to cross to backing.
                     await self.runtime.convert(clean["backing"], backing_out, "backing")
             outputs = {"lead": lead_out, "backing": backing_out}
+            if automatic_song_eligible:
+                decision_path = attempt_dir / "accepted-song-shift.json"
+                await audio.run_blocking(decision_path.write_text, json.dumps({
+                    "song_octave_shift": automatic_song_shift, "song_octave_source": "automatic",
+                }), encoding="utf-8")
+                outputs["song_octave_decision"] = decision_path
             if adaptive_quality:
                 outputs["lead_qa"] = lead_out.with_suffix(".qa.json")
                 outputs["backing_qa"] = backing_out.with_suffix(".qa.json")

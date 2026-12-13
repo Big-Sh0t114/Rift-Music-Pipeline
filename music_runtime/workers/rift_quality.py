@@ -159,6 +159,50 @@ def tame_high_band(source, output, excess):
     return adjusted, high_band_excess(source, adjusted), cut_db
 
 
+def tame_octave_brightness(source, output):
+    """Reduce excess upper mids and sibilance on an aligned octave-raised phrase."""
+    if len(output) < RATE // 12:
+        return output, {}
+    hop = RATE // 100
+
+    def energy(samples):
+        return ndimage.uniform_filter1d(np.square(samples), size=3 * hop, mode="nearest")[::hop]
+
+    source_power, output_power = energy(source), energy(output)
+    audible = output_power > max(1e-7, output_power.max() * 1e-3)
+    source_active = source_power > max(1e-8, source_power.max() * 1e-4)
+    if not audible.any() or not source_active.any():
+        return output, {}
+
+    result = output.copy()
+    cuts = {}
+    for low, high, margin, reference_floor, max_cut in (
+        (2100, 5200, 2.5, -22.0, 4.5),
+        (5900, 9500, 2.0, -29.0, 3.0),
+    ):
+        bandpass = signal.butter(2, (low, high), fs=RATE, btype="bandpass", output="sos")
+        source_band = signal.sosfiltfilt(bandpass, source)
+        output_band = signal.sosfiltfilt(bandpass, output)
+        reference = 10 * np.log10((energy(source_band) + 1e-12) / (source_power + 1e-12))
+        ratio = 10 * np.log10((energy(output_band) + 1e-12) / (output_power + 1e-12))
+        # A local reference exempts bright source vowels and consonants. The
+        # phrase percentile prevents quiet gaps from over-triggering the cut.
+        typical = max(reference_floor, float(np.percentile(reference[source_active], 65)))
+        local_reference = ndimage.percentile_filter(reference, percentile=65, size=11, mode="nearest")
+        excess = ratio - np.maximum(local_reference, typical) - margin
+        cut = np.where(audible, np.clip(.55 * excess, 0., max_cut), 0.)
+        if not cut.any():
+            continue
+        cut = ndimage.gaussian_filter1d(cut, sigma=2.3)
+        envelope = np.interp(np.arange(len(output)), np.arange(len(cut)) * hop, cut)
+        result -= (1. - 10. ** (-envelope / 20.)) * output_band
+        cuts[f"{low}-{high}"] = {
+            "peak_cut_db": round(float(cut.max()), 3),
+            "seconds_above_half_db": round(np.count_nonzero(cut > .5) / 100., 2),
+        }
+    return (result, cuts) if cuts else (output, cuts)
+
+
 def measure(source, output, reference_f0, pitch):
     if len(output) != len(source) or not np.isfinite(output).all() or rms(output) < FLOOR / 10:
         return 1.0, None, False

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from . import audio
 from .settings import PipelineError, load_settings
 from .phrase_assets import phrase_assets_ready
 from .octave_probe_assets import (
@@ -25,6 +26,7 @@ from .octave_probe_assets import (
     octave_probe_assets_state,
 )
 from .workers.rift_profile import read_profile
+from .workers.rift_song_intervals import FOURTH_SHIFTS, SONG_SHIFTS
 
 if TYPE_CHECKING:
     from .installer import RuntimeInstaller
@@ -479,11 +481,13 @@ class MusicRuntime:
                 identity = f"rift:{path}|missing|{self.settings['runtime']['device']}"
             if role in self._voice_profiles:
                 identity += "|profile:" + self._voice_profiles[role][1]
-            if role == "lead" and settings.get("octave_probe") is True:
+            song_target = settings.get("song_octave_target_voice", "unknown")
+            if role == "lead" and (settings.get("octave_probe") is True or song_target != "unknown"):
                 probe_state = octave_probe_assets_state(self.runtime_dir / "models/octave_probe", verify=True)
                 identity += (
                     f"|{OCTAVE_PROBE_IMPLEMENTATION}|schema:{OCTAVE_PROBE_SCHEMA_VERSION}"
                     f"|target:{settings.get('octave_probe_target_voice', 'unknown')}"
+                    f"|song_target:{song_target}"
                     f"|assets:{probe_state['state']}:{probe_state['fingerprint']}"
                 )
             rift[role] = hashlib.sha256(identity.encode("utf-8")).hexdigest()
@@ -540,7 +544,8 @@ class MusicRuntime:
         phrase_models_ready = not phrases_required or phrase_assets_ready(self.runtime_dir / "models/phrases")
         probe_state = (
             octave_probe_assets_state(self.runtime_dir / "models/octave_probe", verify=True)
-            if rift_settings.get("octave_probe") is True else None
+            if (rift_settings.get("octave_probe") is True
+                or rift_settings.get("song_octave_target_voice", "unknown") != "unknown") else None
         )
         backing_value = rift_settings.get("backing_checkpoint") or rift_settings.get("checkpoint")
         backing_checkpoint = Path(backing_value).expanduser() if backing_value else None
@@ -686,12 +691,13 @@ class MusicRuntime:
             if not python.is_file():
                 raise PipelineError("audio_runtime_missing", "The isolated UVR environment is not prepared.")
             model = str(self.settings["separation"][f"{kind}_model"])
+            refinement = self.settings["separation"].get("backing_refinement_model") if kind == "backing" else None
             installer_fingerprint = self._audio_installer_fingerprint()
-            if _prepared_model_files(
-                self.runtime_dir,
-                model,
-                expected_fingerprint=installer_fingerprint,
-            ) is None or installer_fingerprint is None:
+            required_models = (model, refinement) if refinement else (model,)
+            if installer_fingerprint is None or any(
+                _prepared_model_files(self.runtime_dir, name, expected_fingerprint=installer_fingerprint) is None
+                for name in required_models
+            ):
                 raise PipelineError("separation_assets_missing", "Prepare the configured separator model before processing audio.")
             ffmpeg = _ffmpeg_executable(self.settings, self.runtime_dir)
             if ffmpeg is None:
@@ -710,7 +716,10 @@ class MusicRuntime:
                 }
                 command = [str(python), "-u", str(self.worker_dir / "audio_worker.py"), "--runtime-dir", str(self.runtime_dir)]
                 await self._audio.start(command, self.runtime_dir, startup)
-            response = await self._audio.request({"cmd": "separate", "input": str(source), "output_dir": str(target), "kind": kind, "model": model})
+            request = {"cmd": "separate", "input": str(source), "output_dir": str(target), "kind": kind, "model": model}
+            if refinement:
+                request["refinement_model"] = refinement
+            response = await self._audio.request(request)
             paths = response.get("stems")
             if not isinstance(paths, dict):
                 raise PipelineError("worker_invalid_response", "The separator returned an invalid stem map.")
@@ -749,11 +758,11 @@ class MusicRuntime:
             checkpoint_key = "backing_checkpoint" if role == "backing" else "checkpoint"
             speaker_key = "backing_speaker" if role == "backing" else "speaker"
             shift_key = "backing_key_shift" if role == "backing" else "key_shift"
-            if type(song_octave_shift) is not int or song_octave_shift not in {-12, 0, 12}:
-                raise PipelineError("invalid_octave_shift", "The song octave shift must be -12, 0, or 12.")
+            if type(song_octave_shift) is not int or song_octave_shift not in SONG_SHIFTS:
+                raise PipelineError("invalid_octave_shift", "The song shift must be -12, -5, 0, 5, or 12.")
             configured_song_shift = rift.get("song_octave_shift", 0)
-            if type(configured_song_shift) is not int or configured_song_shift not in {-12, 0, 12}:
-                raise PipelineError("invalid_settings", "[rift].song_octave_shift must be -12, 0, or 12.")
+            if type(configured_song_shift) is not int or configured_song_shift not in SONG_SHIFTS:
+                raise PipelineError("invalid_settings", "[rift].song_octave_shift must be -12, -5, 0, 5, or 12.")
             manual_shift = int(rift.get(shift_key, 0))
             if configured_song_shift and manual_shift:
                 raise PipelineError(
@@ -764,9 +773,8 @@ class MusicRuntime:
             # whole-song decision. Validated settings reject a configured lock
             # alongside either manual override.
             effective_song_shift = configured_song_shift or (song_octave_shift if manual_shift == 0 else 0)
-            octave_probe_eligible = bool(
+            automatic_octave_eligible = bool(
                 role == "lead"
-                and rift.get("octave_probe") is True
                 and rift.get("adaptive_quality") is True
                 and rift.get("timbre_slicing", True) is True
                 and rift.get("domain_alignment", True) is True
@@ -776,9 +784,11 @@ class MusicRuntime:
                 and int(rift.get("backing_key_shift", 0)) == 0
                 and effective_song_shift == 0
             )
+            song_target = rift.get("song_octave_target_voice", "unknown")
+            octave_probe_enabled = rift.get("octave_probe") is True
             octave_probe_assets = (
                 octave_probe_assets_state(self.runtime_dir / "models/octave_probe", verify=True)
-                if octave_probe_eligible else None
+                if automatic_octave_eligible and (octave_probe_enabled or song_target != "unknown") else None
             )
             checkpoint_value = rift.get(checkpoint_key) or rift.get("checkpoint")
             checkpoint = Path(checkpoint_value).expanduser()
@@ -794,6 +804,12 @@ class MusicRuntime:
             except ValueError:
                 raise PipelineError("path_outside_runtime", "Audio job paths must stay inside the managed music runtime.") from None
             domain_ffmpeg = _ffmpeg_executable(self.settings, self.runtime_dir)
+            needs_fourth = effective_song_shift in FOURTH_SHIFTS
+            song_fourth_available = (automatic_octave_eligible or needs_fourth) and domain_ffmpeg is not None and await audio.run_blocking(
+                audio.supports_rubberband, domain_ffmpeg,
+            )
+            if needs_fourth and not song_fourth_available:
+                raise PipelineError("vocal_retune_unavailable", "A vocal fourth requires Rubber Band for pitch restoration.")
             response = await self._rift.request(
                 {
                     "cmd": "convert",
@@ -821,10 +837,12 @@ class MusicRuntime:
                         "pitch_range": rift.get(f"{role}_pitch_range", []),
                         **({"voice_profile": self._voice_profiles[role][0]} if role in self._voice_profiles else {}),
                         **({"domain_ffmpeg": str(domain_ffmpeg)} if domain_ffmpeg else {}),
+                        **({"song_fourth_available": True} if song_fourth_available else {}),
                         "device": str(self.settings["runtime"]["device"]),
                         **({
-                            "octave_probe": True,
+                            "octave_probe": octave_probe_enabled,
                             "octave_probe_target_voice": str(rift.get("octave_probe_target_voice", "unknown")),
+                            "song_octave_target_voice": song_target,
                             "octave_probe_asset_state": octave_probe_assets["state"],
                             "octave_probe_asset_fingerprint": octave_probe_assets["fingerprint"],
                         } if octave_probe_assets is not None else {}),

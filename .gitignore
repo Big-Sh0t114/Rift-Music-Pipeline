@@ -14,3 +14,4 @@ credentials/
 music_library.json.lock
 *.tmp
 *.partial
+checks/

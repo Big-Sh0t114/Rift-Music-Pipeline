@@ -10,7 +10,7 @@ from urllib.request import urlopen
 
 
 OCTAVE_PROBE_SCHEMA_VERSION = 1
-OCTAVE_PROBE_IMPLEMENTATION = "rift_octave_probe_shadow_v1"
+OCTAVE_PROBE_IMPLEMENTATION = "rift_octave_probe_shadow_v2"
 MODELS = {
     "audioset-yamnet-1.onnx": (
         "https://essentia.upf.edu/models/audio-event-recognition/yamnet/audioset-yamnet-1.onnx",

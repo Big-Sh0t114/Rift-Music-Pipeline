@@ -26,7 +26,8 @@ from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import Any, Callable, Mapping, Sequence
 
-from .settings import PipelineError, load_settings
+from .settings import DEFAULTS, PipelineError, load_settings
+from .workers.vocal_split import BACKING_REFINEMENT_MODEL, BACKING_REFINEMENT_SHA256
 
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -1206,6 +1207,18 @@ class RuntimeInstaller:
         files: dict[str, list[dict[str, Any]]] = {}
         for filename in dict.fromkeys(str(value) for value in configured.values()):
             entry = self.manifest.get("models", {}).get(filename)
+            if filename == BACKING_REFINEMENT_MODEL:
+                # Share the pinned UVR metadata. Preparing one optional model
+                # must not invalidate the unrelated installed components.
+                vocals_entry = self.manifest["models"][DEFAULTS["separation"]["vocals_model"]]
+                metadata = [item for item in vocals_entry["files"]
+                            if item["name"] in {"vr_model_data.json", "mdx_model_data.json"}]
+                entry = {"files": [*metadata, {
+                    "name": filename,
+                    "url": f"https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/{filename}",
+                    "size_bytes": 52786726,
+                    "sha256": BACKING_REFINEMENT_SHA256,
+                }]}
             if not isinstance(entry, dict):
                 raise PipelineError("model_not_pinned", f"The selected separation model {filename} has no pinned asset manifest.")
             manifest_files: list[dict[str, Any]] = []

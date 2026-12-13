@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
+from .workers.rift_song_intervals import FOURTH_SHIFTS, SONG_SHIFTS
+from .workers.vocal_split import BACKING_REFINEMENT_MODEL
+
 
 RUNTIME_ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,6 +54,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "separation": {
         "vocals_model": "mel_band_roformer_vocals_becruily.ckpt",
         "backing_model": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
+        "backing_refinement_model": "",
         "clean_model": "UVR-DeEcho-DeReverb.pth",
     },
     "rift": {
@@ -74,6 +78,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "allow_octave_jump": False,
         "octave_probe": False,
         "octave_probe_target_voice": "unknown",
+        "song_octave_target_voice": "unknown",
         "lead_pitch_range": [],
         "backing_pitch_range": [],
         "lead_voice_profile": "",
@@ -284,6 +289,11 @@ def validate_settings(
         raise PipelineError("invalid_settings", "[netease].profile contains unsupported characters.")
 
     sep = merged["separation"]
+    refinement = _text("separation", "backing_refinement_model", sep.pop("backing_refinement_model"), 128, empty=True)
+    if refinement:
+        if refinement != BACKING_REFINEMENT_MODEL or refinement == sep["backing_model"]:
+            raise PipelineError("invalid_settings", "[separation].backing_refinement_model must be UVR_MDXNET_KARA_2.onnx and differ from backing_model.")
+        sep["backing_refinement_model"] = refinement
     for key, model in tuple(sep.items()):
         model = _text("separation", key, model, 128)
         if not re.fullmatch(r"[A-Za-z0-9_. -]{1,128}", model) or ".." in model:
@@ -307,8 +317,10 @@ def validate_settings(
     r["key_shift"] = _integer("rift", "key_shift", r["key_shift"], -24, 24)
     r["backing_key_shift"] = _integer("rift", "backing_key_shift", r["backing_key_shift"], -24, 24)
     song_octave_shift = r["song_octave_shift"]
-    if type(song_octave_shift) is not int or song_octave_shift not in {-12, 0, 12}:
-        raise PipelineError("invalid_settings", "[rift].song_octave_shift must be -12, 0, or 12.")
+    if type(song_octave_shift) is not int or song_octave_shift not in SONG_SHIFTS:
+        raise PipelineError("invalid_settings", "[rift].song_octave_shift must be -12, -5, 0, 5, or 12.")
+    if song_octave_shift in FOURTH_SHIFTS and not (r["adaptive_quality"] and r["timbre_slicing"]):
+        raise PipelineError("invalid_settings", "A vocal fourth requires adaptive phrase processing.")
     if song_octave_shift and (r["key_shift"] or r["backing_key_shift"]):
         raise PipelineError(
             "invalid_settings",
@@ -329,10 +341,11 @@ def validate_settings(
             raise PipelineError("invalid_settings", f"[rift].{key} must be true or false.")
     if type(r["octave_probe"]) is not bool:
         raise PipelineError("invalid_settings", "[rift].octave_probe must be true or false.")
-    target_voice = _text("rift", "octave_probe_target_voice", r["octave_probe_target_voice"], 16)
-    if target_voice not in {"unknown", "female", "male"}:
-        raise PipelineError("invalid_settings", "[rift].octave_probe_target_voice must be unknown, female, or male.")
-    r["octave_probe_target_voice"] = target_voice
+    for key in ("octave_probe_target_voice", "song_octave_target_voice"):
+        target_voice = _text("rift", key, r[key], 16)
+        if target_voice not in {"unknown", "female", "male"}:
+            raise PipelineError("invalid_settings", f"[rift].{key} must be unknown, female, or male.")
+        r[key] = target_voice
     for key in ("lead_pitch_range", "backing_pitch_range"):
         raw_pitch_range = r[key]
         if not isinstance(raw_pitch_range, list) or len(raw_pitch_range) not in (0, 3):
