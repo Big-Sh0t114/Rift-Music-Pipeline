@@ -1,5 +1,6 @@
 """Cluster-level conditioning and inference for phrase-based vocal conversion."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import math
 
@@ -197,7 +198,10 @@ def _upper_register_pitch(samples, pitch, source_f0, source_confidence, *, expec
         return f0, confidence
     # Half-speed playback moves very high F0 into the tracker's reliable
     # range. Only recover frames with independent support at the intended F0.
-    slowed_f0, slowed_conf = pitch(signal.resample_poly(samples, 2, 1))
+    try:
+        slowed_f0, slowed_conf = pitch(signal.resample_poly(samples, 2, 1))
+    except (RuntimeError, ValueError):
+        return f0, confidence
     size = min(len(f0), len(confidence), len(high), (len(slowed_f0) + 1) // 2, (len(slowed_conf) + 1) // 2)
     expected = expected[:size]
     lowered = 2 * slowed_f0[:size * 2:2]
@@ -273,18 +277,83 @@ def _upper_register_metrics(source_f0, source_confidence, output_f0, output_conf
             break
     worst_local = max(window_losses, default=None, key=lambda value: value[0])
     worst_local_loss = worst_local[0] if worst_local is not None else None
+    # A single lost or octave-flipped note can be invisible in a 14 s section.
+    # Require at least 250 ms of confident singing in a 400 ms window.
+    missed = source_voiced & ~expected_nearby
+    width = min(40, size)
+    cumulative = np.r_[0, np.cumsum(source_voiced)]
+    counts = cumulative[width:] - cumulative[:-width]
+    cumulative = np.r_[0, np.cumsum(missed)]
+    errors = cumulative[width:] - cumulative[:-width]
+    local = np.divide(errors, counts, out=np.zeros_like(errors, dtype=float), where=counts >= 25)
+    worst = int(np.argmax(local))
+    failed = source_pitch[missed] * 2 ** (expected_shift / 12)
     return {
         "source_voiced_frames": source_count,
         "source_voiced_ratio": source_count / size,
         "voiced_coverage": coverage,
         "voiced_frame_loss": 1.0 - coverage,
         "expected_octave_coverage": expected_coverage,
+        "worst_note_loss": float(local[worst]),
+        "worst_note_start_seconds": worst / 100.0 if local[worst] else None,
+        "missed_target_median_hz": float(np.median(failed)) if len(failed) else None,
         "post_shift_semitones": measured_shift,
         "worst_local_voiced_loss": worst_local_loss,
         "worst_local_window_seconds": ([round(worst_local[1] / 100.0, 3), round(worst_local[2] / 100.0, 3)]
                                         if worst_local is not None else None),
         "local_windows_checked": len(window_losses),
     }
+
+
+def _pitch_faults(metrics, shift):
+    if not metrics or metrics["source_voiced_frames"] < 30 or metrics["source_voiced_ratio"] < .2:
+        return []
+    faults = []
+    measured = metrics["post_shift_semitones"]
+    if measured is None or abs(measured - shift) > 1:
+        faults.append("wrong_shift")
+    if metrics["expected_octave_coverage"] < .80:
+        faults.append("low_pitch_coverage")
+    local = metrics.get("worst_note_loss", 0)
+    if local >= .65 or (local >= .50 and metrics["expected_octave_coverage"] < .95):
+        faults.append("localized_pitch_loss")
+    return faults
+
+
+def _pitch_safe(candidate, primary, shift):
+    """A retry must keep the intended melody even if it recovers voiced frames."""
+    if not primary or primary["source_voiced_frames"] < 30 or primary["source_voiced_ratio"] < .2:
+        return True
+    if not candidate or candidate["post_shift_semitones"] is None:
+        return False
+    return (abs(candidate["post_shift_semitones"] - shift) <= 1
+            and candidate["expected_octave_coverage"] >= primary["expected_octave_coverage"] - .02
+            and candidate["voiced_coverage"] >= primary["voiced_coverage"] - .02
+            and candidate.get("worst_note_loss", 0) <= max(.35, primary.get("worst_note_loss", 0) + .10))
+
+
+def _pitch_recovered(candidate, primary, shift):
+    if not _pitch_faults(primary, shift) or not _pitch_safe(candidate, primary, shift):
+        return False
+    return (candidate["expected_octave_coverage"] >= primary["expected_octave_coverage"] + .05
+            or candidate.get("worst_note_loss", 0) <= primary.get("worst_note_loss", 0) - .25
+            or not _pitch_faults(candidate, shift))
+
+
+def _support_lifts(metrics, shift, pitch_range):
+    """Move the failed notes toward the speaker for inference only."""
+    if not _pitch_faults(metrics, shift):
+        return ()
+    hz = metrics["missed_target_median_hz"]
+    if not hz:
+        return ()
+    note = 69 + 12 * math.log2(hz / 440)
+    low, _, high = pitch_range or (52, 60, 69)
+    direction = 1 if note < low else -1 if note > high else 0
+    if not direction:
+        return ()
+    amounts = (4, 8) if shift == -12 and direction > 0 else (4,)
+    return tuple(direction * amount for amount in amounts if abs(shift + direction * amount) <= 24)
 
 
 def _upper_register_gate(metrics):
@@ -297,6 +366,8 @@ def _upper_register_gate(metrics):
         reasons.append("expected_octave_coverage_low")
     if metrics["worst_local_voiced_loss"] is not None and metrics["worst_local_voiced_loss"] >= 0.4:
         reasons.append("localized_voiced_dropout")
+    if "localized_pitch_loss" in _pitch_faults(metrics, 12):
+        reasons.append("localized_pitch_loss")
     return reasons, "quality_gate_not_triggered" if not reasons else None
 
 
@@ -322,26 +393,30 @@ def _rescue_metrics_json(metrics):
             for key, value in metrics.items()}
 
 
-def _rescue_candidate_quality(metrics, primary, *, waveform_octave=False):
+def _rescue_candidate_quality(metrics, primary, *, waveform_octave=False, expected_shift=12):
     if metrics is None:
         return False, "candidate_pitch_not_reliable", False
     shift = metrics["post_shift_semitones"]
-    if shift is None or abs(shift - 12.0) > 1.0:
-        return False, "final_pitch_not_near_requested_octave", False
+    if shift is None or abs(shift - expected_shift) > 1.0:
+        reason = "final_pitch_not_near_requested_octave" if expected_shift == 12 else "final_pitch_not_near_requested_shift"
+        return False, reason, False
     if metrics["expected_octave_coverage"] < 0.35:
         return False, "expected_octave_coverage_unusable", False
     if metrics["voiced_coverage"] + 0.02 < primary["voiced_coverage"]:
         return False, "voicing_worse_than_primary", False
     if metrics["expected_octave_coverage"] + 0.02 < primary["expected_octave_coverage"]:
         return False, "octave_coverage_worse_than_primary", False
+    if metrics.get("worst_note_loss", 0) > max(.35, primary.get("worst_note_loss", 0) + .10):
+        return False, "localized_pitch_regression", False
     improvements = (
+        primary.get("worst_note_loss", 0) - metrics.get("worst_note_loss", 0) >= .25,
         primary["voiced_frame_loss"] - metrics["voiced_frame_loss"] >= 0.05,
         metrics["expected_octave_coverage"] - primary["expected_octave_coverage"] >= 0.08,
         primary["worst_local_voiced_loss"] is not None
         and metrics["worst_local_voiced_loss"] is not None
         and primary["worst_local_voiced_loss"] - metrics["worst_local_voiced_loss"] >= 0.15,
     )
-    if not any(improvements):
+    if not any(improvements) and not _pitch_recovered(metrics, primary, expected_shift):
         return False, "candidate_did_not_materially_improve_voicing", False
     if waveform_octave:
         # Time stretching can move individual voicing boundaries. Prefer its
@@ -354,7 +429,7 @@ def _rescue_candidate_quality(metrics, primary, *, waveform_octave=False):
         )
     else:
         complete = metrics["voiced_frame_loss"] <= 0.08 and metrics["expected_octave_coverage"] >= 0.65
-    return True, None, complete
+    return True, None, complete and not _pitch_faults(metrics, expected_shift)
 
 
 def _rescue_score(metrics):
@@ -609,6 +684,26 @@ def content_moments(mono, phrases, tracks, cluster, extract_content):
     return mean.astype(np.float32), np.sqrt(np.maximum(1e-8, squares / count - mean ** 2)).astype(np.float32)
 
 
+def _register_windows(f0, voiced):
+    """Find sustained extremes inside a phrase, ignoring isolated F0 spikes."""
+    width = 400  # four seconds at the RMVPE hop
+    last = max(0, len(f0) - width)
+    lower, upper, dense = [], [], []
+    for start in sorted({*range(0, last, 25), last}):
+        selected = slice(start, start + width)
+        notes = f0[selected][voiced[selected]]
+        if len(notes) >= 180:
+            low, high = np.quantile(notes, [.15, .85])
+            lower.append((float(low), -np.count_nonzero(notes <= low), -len(notes), start))
+            upper.append((-float(high), -np.count_nonzero(notes >= high), -len(notes), start))
+            dense.append((-len(notes), abs(start - last / 2), start))
+    if not dense:
+        return None
+    low, high = min(lower), min(upper)
+    return {"lower_f0_hz": low[0], "upper_f0_hz": -high[0],
+            "lower_start": low[-1], "upper_start": high[-1], "time_start": min(dense)[-1]}
+
+
 def _select_octave_probe_excerpts(mono, phrases, tracks, *, cover_song=False):
     """Pick deterministic lower, middle, and upper reliably voiced phrases."""
     candidates = []
@@ -624,6 +719,9 @@ def _select_octave_probe_excerpts(mono, phrases, tracks, *, cover_song=False):
         duration = (phrase.end - phrase.start) / RATE
         if count < 180 or duration < 2.5 or count / size < 0.2:
             continue
+        windows = _register_windows(f0, voiced) if cover_song else {}
+        if windows is None:
+            continue
         voiced_f0 = f0[voiced]
         candidates.append({
             "phrase_index": index,
@@ -635,6 +733,7 @@ def _select_octave_probe_excerpts(mono, phrases, tracks, *, cover_song=False):
             "phrase_end": phrase.end,
             "phrase_center": int((phrase.start + phrase.end) / 2),
             "voiced_center": phrase.start + int(np.median(np.flatnonzero(voiced))) * (RATE // 100),
+            **windows,
         })
     if not candidates:
         return []
@@ -650,7 +749,8 @@ def _select_octave_probe_excerpts(mono, phrases, tracks, *, cover_song=False):
         time_targets = np.linspace(first, last, num=9)[1::2]
         # Register extremes protect exposed notes. Time-spaced samples prevent
         # a short verse or one recurring phrase from driving the whole song.
-        targets = (targets[0], targets[-1], *[("time", value, "phrase_center") for value in time_targets])
+        lower = ("lower", min(item["lower_f0_hz"] for item in candidates), "lower_f0_hz")
+        targets = (lower, targets[-1], *[("time", value, "phrase_center") for value in time_targets])
     selected = []
     for band, target, key in targets:
         used = {item["phrase_index"] for item in selected}
@@ -674,6 +774,8 @@ def _select_octave_probe_excerpts(mono, phrases, tracks, *, cover_song=False):
         duration_samples = min(4 * RATE, phrase.end - phrase.start)
         center = item["voiced_center"]
         clip_start = max(phrase.start, min(phrase.end - duration_samples, center - duration_samples // 2))
+        if cover_song:
+            clip_start = min(phrase.end - duration_samples, phrase.start + item[f"{band}_start"] * (RATE // 100))
         clip_end = clip_start + duration_samples
         context = int(0.25 * RATE)
         probe_start, probe_end = max(0, clip_start - context), min(len(mono), clip_end + context)
@@ -882,6 +984,9 @@ def _rendered_octave_assessment(pairs, source_count, shift, *, target_voice_gain
         )
         if measured is None or abs(measured - shift) > .5:
             return None, "candidate_octave_mismatch"
+        if (candidate.get("worst_note_loss", 0) >= .65
+                and candidate["worst_note_loss"] > baseline.get("worst_note_loss", 0) + .15):
+            return None, "candidate_local_pitch_regression"
         if (candidate["voiced_coverage"] < max(.85, baseline["voiced_coverage"] - .08)
                 or candidate["expected_octave_coverage"] < max(.80, baseline["expected_octave_coverage"] - .10)
                 or local_regression):
@@ -950,12 +1055,14 @@ def _trial_song_octaves(mono, phrases, tracks, pitch, infer, settings, models, e
                 candidate_track = (_upper_register_pitch(candidate, pitch, *source_track, expected_shift=final_shift)
                                    if final_shift > 0 else pitch(candidate))
                 metrics = _upper_register_metrics(*source_track, *candidate_track, expected_shift=final_shift)
-                if base_shift == 0:
+                # The baseline can already contain a phrase-local octave. Use
+                # its intended register as the reference for a fair comparison.
+                relative_shift = final_shift - base_shift
+                if abs(relative_shift) <= 12:
+                    reference = (source_track[0] * 2 ** (base_shift / 12), source_track[1])
                     periodicity = compare_shifted_periodicity(
-                        baseline, candidate, source_track, base_track, candidate_track, final_shift,
+                        baseline, candidate, reference, base_track, candidate_track, relative_shift,
                     )
-                elif base_shift == final_shift:
-                    periodicity = {"median_gain_db": 0.}
                 else:
                     periodicity = None
                 pairs[shift].append((base, metrics, periodicity))
@@ -981,16 +1088,25 @@ def _trial_song_octaves(mono, phrases, tracks, pitch, infer, settings, models, e
         }
         result["voice_classifier_asset_state"] = settings.get("octave_probe_asset_state", "unavailable")
     usable = []
+    profile = settings.get("voice_profile") or {}
+    domain = _domain_module()
+    risks = domain.song_register_risk(
+        tracks, settings.get("pitch_range") or profile.get("pitch_range"),
+        None if settings.get("pitch_range") else profile.get("pitch_tails"),
+    ) if domain else {}
     for shift, samples in pairs.items():
         final_shift = 0 if shift in FOURTH_SHIFTS else shift
         voice_gain = _target_voice_improvement(labels.get(0), labels.get(shift), target)
         gain, reason = _rendered_octave_assessment(samples, len(excerpts), final_shift, target_voice_gain=voice_gain)
         if reason is None:
-            if labels.get(shift, {}).get("source_voice") not in {None, "unknown", target}:
+            if risks.get(shift, {}).get("reject"):
+                reason = "candidate_worsens_speaker_register"
+            elif labels.get(shift, {}).get("source_voice") not in {None, "unknown", target}:
                 reason = "candidate_does_not_match_target_voice"
             elif _target_voice_regression(labels.get(0), labels.get(shift), target):
                 reason = "candidate_target_voice_regression"
         result["candidates"][str(shift)] = {"periodicity_gain_db": gain, "target_voice_gain": voice_gain,
+                                              "register_risk": risks.get(shift),
                                               "rejection_reason": reason}
         if reason is None:
             usable.append((voice_gain is not None, voice_gain if voice_gain is not None else gain, shift))
@@ -1212,16 +1328,19 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
     )
     octave_trials = None
     preserve_rng = settings.get("_song_octave_trial_preserve_rng")
+    preserve_trial = settings.get("_preserve_trial_rng", nullcontext)
     audition_fourths = (settings.get("song_fourth_available") is True and song_octave_plan is not None
                         and song_octave_plan.reliable_phrases >= 4)
     if callable(preserve_rng) and (audition_fourths or song_octave_reason == "song_octave_mixed_register"):
-        song_octave_shift, octave_trials = _trial_song_octaves(
+        trial_shift, octave_trials = _trial_song_octaves(
             mono, phrases, tracks, pitch, infer, settings, models, extract_content, preserve_rng,
         )
-        if song_octave_shift:
-            song_octave_source, song_octave_reason = "automatic", octave_trials["reason"]
-        elif audition_fourths:
-            song_octave_source, song_octave_reason = None, octave_trials["reason"]
+        # A song made up of short reliable phrases can have strong pooled
+        # evidence but no four eligible previews. No audition took place.
+        if octave_trials["reason"] != "insufficient_spaced_voiced_excerpts":
+            song_octave_shift = trial_shift
+            song_octave_source = "automatic" if trial_shift else None
+            song_octave_reason = octave_trials["reason"]
     song_inference_shift = song_octave_shift if song_octave_shift in FOURTH_SHIFTS else 0
     if song_inference_shift:
         song_octave_shift = 0
@@ -1346,13 +1465,20 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                     predicted, virtual_lift, settings.get("domain_ffmpeg"), pitch,
                 )
             core = np.asarray(predicted[:end - start][trim], dtype=np.float32).copy()
+            usable = quality.usable_audio(source, core)
+            output_track = (np.zeros_like(f0), np.zeros_like(source_confidence))
+            if usable and np.count_nonzero(f0 > 0) >= 10:
+                output_track = _upper_register_pitch(core, pitch, f0, source_confidence, expected_shift=final_shift)
+            metrics = _upper_register_metrics(f0, source_confidence, *output_track, expected_shift=final_shift)
             if song_inference_shift and virtual_lift == song_inference_shift:
-                restored = _upper_register_metrics(f0, source_confidence, *pitch(core), expected_shift=0)
-                if restored and restored["source_voiced_frames"] >= 30:
-                    measured = restored["post_shift_semitones"]
-                    if measured is None or abs(measured) > 1.0 or restored["expected_octave_coverage"] < .65:
+                if metrics and metrics["source_voiced_frames"] >= 30:
+                    measured = metrics["post_shift_semitones"]
+                    if measured is None or abs(measured) > 1.0 or metrics["expected_octave_coverage"] < .65:
                         raise RuntimeError("Vocal fourth did not restore the original pitch.")
-            return core, quality.measure(source, core, f0, pitch), {
+            loss = metrics["voiced_frame_loss"] if metrics and metrics["source_voiced_frames"] >= 10 else None
+            measurement = (loss, quality.high_band_excess(source, core), True) if usable else (1., None, False)
+            return core, measurement, {
+                "pitch_metrics": metrics, "output_track": output_track,
                 "rift_key_shift_applied": shift,
                 "virtual_lift_applied": virtual_lift,
                 "formant_ratio_applied": formant_ratio,
@@ -1379,14 +1505,23 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
             render_state = {"rift_key_shift_applied": final_shift, "virtual_lift_applied": 0,
                             "formant_ratio_applied": 1.0, "cvec_alpha_applied": 0.0,
                             "retune": {"length_drift_samples": 0, "f0_shift_semitones": None}}
-        if render_state["virtual_lift_applied"] and (not valid or (loss is not None and loss > quality.LOSS_LIMIT)):
+        initial_metrics = render_state.get("pitch_metrics")
+        cpu_optimized = settings.get("cpu_optimized", False)
+        direct_comparison = None
+        compare_direct = (not song_inference_shift and final_shift == 0
+                          and abs(render_state["virtual_lift_applied"]) >= 4
+                          and initial_metrics is not None and initial_metrics["source_voiced_frames"] >= 100)
+        if render_state["virtual_lift_applied"] and (
+                quality.needs_voice_retry(valid, loss, cpu_optimized)
+                or (not cpu_optimized and (_pitch_faults(initial_metrics, final_shift) or compare_direct))):
             primary = (output, (loss, excess, valid), render_state)
             try:
-                fallback = generate(
-                    guidance, render_state["cvec_alpha_applied"], data, loudness, 0,
-                    render_state["formant_ratio_applied"],
-                    source_stats if render_state["formant_ratio_applied"] == formant_candidate else None,
-                )
+                with preserve_trial():
+                    fallback = generate(
+                        guidance, render_state["cvec_alpha_applied"], data, loudness, 0,
+                        render_state["formant_ratio_applied"],
+                        source_stats if render_state["formant_ratio_applied"] == formant_candidate else None,
+                    )
             except Exception as exc:
                 if not valid:
                     raise
@@ -1394,12 +1529,25 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                 render_state["virtual_fallback_rejected_reason"] = f"fallback_render_failed:{type(exc).__name__}"
             if fallback is not None:
                 alternative, (fallback_loss, fallback_excess, fallback_valid), fallback_state = fallback
+                direct_metrics = fallback_state["pitch_metrics"]
+                safe = _pitch_safe(direct_metrics, initial_metrics, final_shift)
                 improves_voicing = (loss is not None and fallback_loss is not None
-                                    and fallback_loss < loss - 1e-6)
-                accept_fallback = fallback_valid and (not valid or improves_voicing)
+                                    and loss > quality.LOSS_LIMIT and fallback_loss < loss - 1e-6)
+                recovered = _pitch_recovered(direct_metrics, initial_metrics, final_shift)
+                clearer = False
+                if compare_direct and valid and fallback_valid and safe:
+                    direct_comparison = compare_shifted_periodicity(
+                        output, alternative, (f0, source_confidence), render_state["output_track"],
+                        fallback_state["output_track"], 0,
+                    )
+                    clearer = (direct_comparison is not None and direct_comparison["median_gain_db"] >= 1.5
+                               and fallback_excess <= max(6., excess + 1.)
+                               and not _pitch_faults(direct_metrics, final_shift))
+                accept_fallback = fallback_valid and safe and (not valid or improves_voicing or recovered or clearer)
                 if accept_fallback:
                     output, loss, excess, valid = alternative, fallback_loss, fallback_excess, fallback_valid
-                    fallback_state["virtual_fallback_reason"] = "section_quality_validation"
+                    fallback_state["virtual_fallback_reason"] = ("direct_periodicity_gain" if clearer
+                                                                 else "section_quality_validation")
                     render_state = fallback_state
                     alpha = render_state["cvec_alpha_applied"]
                 elif valid:
@@ -1413,8 +1561,11 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
         actual_lift = render_state["virtual_lift_applied"]
         formant_ratio_applied = render_state["formant_ratio_applied"]
         alpha = render_state["cvec_alpha_applied"]
-        retry = np.isfinite(loudness) and (not valid or (loss is not None and loss > quality.LOSS_LIMIT)
-                                           or (excess is not None and excess > 6))
+        retry = np.isfinite(loudness) and (
+            quality.needs_voice_retry(valid, loss, cpu_optimized)
+            or (not cpu_optimized and (bool(_pitch_faults(render_state.get("pitch_metrics"), final_shift))
+                                       or (excess is not None and excess > 6)))
+        )
         cap_high_boost = False
         accepted = False
         retry_domain_fallback_reason = None
@@ -1436,14 +1587,12 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                                      formant_ratio_applied,
                                      source_stats if formant_ratio_applied == formant_candidate else None) if np.isfinite(retry_loudness) else None
             except Exception as exc:
-                rescue_available = (song_octave_shift == 12
+                rescue_available = (not cpu_optimized and (final_shift == 12 or settings.get("domain_alignment"))
                                     and isinstance(settings.get("domain_ffmpeg"), str)
                                     and bool(settings.get("domain_ffmpeg", "").strip()))
                 if not valid and not rescue_available:
                     raise
-                # Keep an unusable +12 primary alive for the bounded optional
-                # lower-shift ladder; elsewhere, retain the established error
-                # behavior for a failed retry with no usable render.
+                # A failed retry can still be recovered at another inference pitch.
                 alternate = None
                 retry_domain_fallback_reason = f"retry_render_failed:{type(exc).__name__}"
             alternative, (new_loss, new_excess, new_valid), alternate_state = alternate or (
@@ -1453,7 +1602,10 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
             keeps_voicing = loss is None or (new_loss is not None and new_loss <= loss + 0.02)
             band_improves = (excess is not None and new_excess is not None and excess > 6
                              and new_excess < excess - 0.5 and keeps_voicing)
-            if new_valid and (not valid or pitch_improves or band_improves):
+            old_metrics, new_metrics = render_state.get("pitch_metrics"), alternate_state.get("pitch_metrics")
+            if (new_valid and _pitch_safe(new_metrics, old_metrics, final_shift)
+                    and (not valid or pitch_improves or band_improves
+                         or _pitch_recovered(new_metrics, old_metrics, final_shift))):
                 prior_state = render_state
                 output, loss, excess, valid = alternative, new_loss, new_excess, True
                 guidance, alpha, accepted = conservative, alternate_state["cvec_alpha_applied"], True
@@ -1465,36 +1617,45 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                 actual_lift = render_state["virtual_lift_applied"]
                 formant_ratio_applied = render_state["formant_ratio_applied"]
 
+        primary_metrics = render_state.get("pitch_metrics")
+        support = ()
+        native_f0 = False
+        if not cpu_optimized and final_shift != 12 and settings.get("domain_alignment") and np.isfinite(loudness):
+            pitch_range = settings.get("pitch_range") or (profile or {}).get("pitch_range")
+            support = tuple(lift for lift in _support_lifts(primary_metrics, final_shift, pitch_range)
+                            if lift not in (actual_lift, lift_candidate))
+            # A voting ensemble can suppress an audible note even when RMVPE
+            # alone tracks it. Only try that track after a severe local failure.
+            native_f0 = ("localized_pitch_loss" in _pitch_faults(primary_metrics, final_shift)
+                         and primary_metrics["worst_note_loss"] >= .8 and guidance.robust_f0 > 0)
+            if native_f0 and (not support or not settings.get("domain_ffmpeg")):
+                support = (actual_lift,)
         rescue = {
             "candidate_attempted": False, "candidate_applied": False,
-            "candidate_model": "RIFT lower shift + formant-preserving Rubber Band",
+            "candidate_model": ("RIFT lower shift + formant-preserving Rubber Band" if final_shift == 12
+                                else "RIFT register support + formant-preserving Rubber Band"),
             "model": None, "rift_key_shift_applied": None,
-            "post_shift_target_semitones": 12 if song_octave_shift == 12 else None,
+            "post_shift_target_semitones": final_shift,
             "before": None, "after": None, "candidates": [], "rejection_reason": None,
         }
-        if song_octave_shift != 12:
-            rescue["rejection_reason"] = "not_whole_song_plus_12"
+        if cpu_optimized:
+            rescue["rejection_reason"] = "cpu_optimized"
+        elif final_shift != 12 and not support:
+            rescue["rejection_reason"] = "no_register_support_needed_or_available"
         else:
-            if valid:
-                try:
-                    primary_f0, primary_confidence = _upper_register_pitch(output, pitch, f0, source_confidence)
-                    primary_metrics = _upper_register_metrics(
-                        f0, source_confidence, primary_f0, primary_confidence,
-                    )
-                except Exception:
-                    primary_metrics = None
-            else:
-                primary_metrics = _upper_register_metrics(
-                    f0, source_confidence, np.zeros_like(f0), np.zeros_like(source_confidence),
-                )
             rescue["before"] = _rescue_metrics_json(primary_metrics)
-            trigger_reasons, gate_reason = _upper_register_gate(primary_metrics)
+            if support:
+                trigger_reasons, gate_reason = _pitch_faults(primary_metrics, final_shift), None
+                if native_f0:
+                    rescue["candidate_model"] = "RIFT RMVPE-only register support"
+            else:
+                trigger_reasons, gate_reason = _upper_register_gate(primary_metrics)
             short_note = (actual_lift == 0 and final_shift == 12 and gate_reason == "source_pitch_not_reliable"
                           and _audible_short_note_dropout(source, f0, source_confidence, primary_metrics))
             if short_note:
                 trigger_reasons, gate_reason = ["audible_short_note_dropout"], None
                 rescue["candidate_model"] = "RIFT light F0 ensemble at +12"
-            elif not isinstance(settings.get("domain_ffmpeg"), str) or not settings["domain_ffmpeg"].strip():
+            elif support != (0,) and not (settings.get("domain_ffmpeg") or "").strip():
                 gate_reason = "rubberband_ffmpeg_not_configured"
             if gate_reason:
                 rescue["rejection_reason"] = gate_reason
@@ -1505,7 +1666,11 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                 rescue_ratio = render_state["formant_ratio_applied"]
                 rescue_stats = source_stats if rescue_ratio == formant_candidate else None
                 candidate_guidance = guidance
-                if short_note:
+                if support:
+                    candidates = [(-lift, None) for lift in support]
+                    if native_f0:
+                        candidate_guidance = quality.Guidance(0, guidance.speaker, guidance.detail, guidance.rescale)
+                elif short_note:
                     candidates = [(0, None)]
                     candidate_guidance = quality.Guidance(1, guidance.speaker, guidance.detail, guidance.rescale)
                 else:
@@ -1522,16 +1687,12 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                               "WORLD": "RIFT lower shift + WORLD octave resynthesis"}.get(
                                   octave_method, rescue["candidate_model"])
                     try:
-                        candidate_output, (candidate_loss, candidate_excess, candidate_valid), candidate_state = generate(
-                            candidate_guidance, rescue_alpha, render_data, render_loudness, virtual_lift,
-                            rescue_ratio, rescue_stats, octave_method=octave_method,
-                        )
-                        candidate_f0, candidate_confidence = _upper_register_pitch(
-                            candidate_output, pitch, f0, source_confidence,
-                        )
-                        candidate_metrics = _upper_register_metrics(
-                            f0, source_confidence, candidate_f0, candidate_confidence,
-                        )
+                        with preserve_trial() if support else nullcontext():
+                            candidate_output, (candidate_loss, candidate_excess, candidate_valid), candidate_state = generate(
+                                candidate_guidance, rescue_alpha, render_data, render_loudness, virtual_lift,
+                                rescue_ratio, rescue_stats, octave_method=octave_method,
+                            )
+                        candidate_metrics = candidate_state["pitch_metrics"]
                     except Exception as exc:
                         rescue["candidates"].append({
                             "model": method,
@@ -1545,6 +1706,7 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
 
                     passes_metrics, candidate_rejection, complete = _rescue_candidate_quality(
                         candidate_metrics, primary_metrics, waveform_octave=octave_method == "waveform",
+                        expected_shift=final_shift,
                     )
                     if not candidate_valid:
                         passes_metrics, candidate_rejection, complete = False, "candidate_audio_unusable", False
@@ -1559,7 +1721,7 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                         "rift_shift_semitones": rift_shift,
                         "compensation_semitones": compensation,
                         "candidate_attempted": True, "candidate_applied": False,
-                        "post_shift_target_semitones": 12,
+                        "post_shift_target_semitones": final_shift,
                         "post_shift_semitones": (round(candidate_metrics["post_shift_semitones"], 3)
                                                   if candidate_metrics is not None
                                                   and candidate_metrics["post_shift_semitones"] is not None else None),
@@ -1609,7 +1771,11 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                 elif rescue["rejection_reason"] is None:
                     rescue["rejection_reason"] = "no_candidate_passed_quality_checks"
                 rescue["trigger_reasons"] = trigger_reasons
-        rescue_summaries.append(rescue)
+        upper_rescue = rescue if final_shift == 12 else {
+            "candidate_attempted": False, "candidate_applied": False,
+            "rejection_reason": "not_plus_12",
+        }
+        rescue_summaries.append(upper_rescue)
         actual_lift = render_state["virtual_lift_applied"]
         formant_ratio_applied = render_state["formant_ratio_applied"]
         alpha = render_state["cvec_alpha_applied"]
@@ -1656,7 +1822,12 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                        "domain_virtual_fallback_reason": render_state.get("virtual_fallback_reason"),
                        "domain_virtual_fallback_rejected_reason": render_state.get("virtual_fallback_rejected_reason"),
                        "domain_formant_fallback_reason": render_state.get("formant_fallback_reason"),
-                       "domain_upper_register_rescue": rescue,
+                       "pitch_before_retry": _rescue_metrics_json(initial_metrics),
+                       "pitch_after_retry": _rescue_metrics_json(render_state.get("pitch_metrics")),
+                       "pitch_faults": _pitch_faults(render_state.get("pitch_metrics"), final_shift),
+                       "direct_periodicity": direct_comparison,
+                       "domain_register_rescue": rescue,
+                       "domain_upper_register_rescue": upper_rescue,
                        "retry_domain_fallback_reason": retry_domain_fallback_reason})
 
     if not any(check["valid"] for check in checks):
@@ -1700,7 +1871,7 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
                      for label, c in clusters.items()],
         "sections": checks, "chunks": checks,
         "upper_register_voicing_rescue": {
-            "scope": "whole_song_plus_12",
+            "scope": "plus_12_sections",
             "attempted_sections": sum(bool(item["candidate_attempted"]) for item in rescue_summaries),
             "applied_sections": sum(bool(item["candidate_applied"]) for item in rescue_summaries),
             "sections": rescue_summaries,
@@ -1719,7 +1890,7 @@ def convert_phrases(mono, pitch, infer, settings, models, extract_content):
             "tail_improvement": song_octave_plan.tail_improvement,
         } if song_octave_plan is not None else None),
         "needs_review": any((cluster.outside or 0) > 0.25 for cluster in clusters.values()) or any(
-            not check["valid"] or (check["voiced_frame_loss"] or 0) > quality.LOSS_LIMIT
+            not check["valid"] or check["pitch_faults"] or (check["voiced_frame_loss"] or 0) > quality.LOSS_LIMIT
             or (check["high_band_excess_db"] or 0) > 6 for check in checks
         ),
     }

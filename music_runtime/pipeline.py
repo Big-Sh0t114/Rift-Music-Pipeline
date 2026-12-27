@@ -19,7 +19,7 @@ from .workers.rift_song_intervals import SONG_SHIFTS
 from .workers.vocal_split import BACKING_REFINEMENT_VERSION
 
 
-VOICE_PROCESSING_VERSION = 20
+VOICE_PROCESSING_VERSION = 22
 MAX_SONG_OCTAVE_DECISION_BYTES = 1024
 
 
@@ -69,7 +69,13 @@ def configured_source_fingerprint(settings: dict[str, Any]) -> str:
 def _fingerprint_sections(settings: dict[str, Any]) -> dict[str, Any]:
     """Keep disabled optional probe defaults out of legacy cache identities."""
     sections = {key: settings.get(key, {}) for key in ("separation", "rift", "mix", "runtime")}
+    runtime = dict(sections["runtime"])
+    if not runtime.get("cpu_low_memory") or runtime.get("device") == "cuda":
+        runtime.pop("cpu_low_memory", None)
+    sections["runtime"] = runtime
     rift = dict(sections.get("rift", {}))
+    if sections["runtime"].get("device") == "cuda" or not rift.get("cpu_optimized"):
+        rift.pop("cpu_optimized", None)
     if rift.get("octave_probe") is not True:
         rift.pop("octave_probe", None)
         rift.pop("octave_probe_target_voice", None)
@@ -361,6 +367,7 @@ class MusicPipeline:
         *,
         audio_outputs: tuple[str, ...] = (),
         allow_silence: tuple[str, ...] = (),
+        duration: float | None = None,
     ) -> dict[str, Path]:
         cached = await self._cached(job_id, stage, fingerprint, expected)
         if cached:
@@ -385,6 +392,9 @@ class MusicPipeline:
         if self._cancelled(job_id):
             raise asyncio.CancelledError
         timeout = max(10, int(self.settings["pipeline"].get("stage_timeout_seconds", 900)))
+        inference_timeout = getattr(self.runtime, "inference_timeout", None)
+        if duration is not None and inference_timeout is not None:
+            timeout = inference_timeout(stage, duration)
         root = self._job_work_dir(job_id)
         attempt_dir = root / "stages" / stage / f"attempt-{time.time_ns()}-{uuid.uuid4().hex[:6]}"
         attempt_dir.mkdir(parents=True, exist_ok=False)
@@ -584,6 +594,7 @@ class MusicPipeline:
         if duration_ms and abs(float(source_info["duration"]) - duration_ms / 1000) > max(3.0, duration_ms / 10000):
             raise PipelineError("duration_mismatch", "Downloaded audio duration does not match the selected song.")
 
+        duration = float(source_info["duration"])
         separation_settings = self.settings.get("separation", {})
         model_fingerprints = getattr(self.runtime, "model_fingerprints", {}) or {}
         separation_models = model_fingerprints.get("separation", {}) if isinstance(model_fingerprints, dict) else {}
@@ -599,7 +610,7 @@ class MusicPipeline:
             return {"vocals": Path(result["vocals"]), "instrumental": Path(result["instrumental"])}
         vocals = await self._perform_stage(
             job_id, "separating", vocals_fp, ("vocals", "instrumental"), separate_vocals,
-            audio_outputs=("vocals", "instrumental"),
+            audio_outputs=("vocals", "instrumental"), duration=duration,
         )
 
         split_identity = {"model": separation_models.get("backing_model", separation_settings.get("backing_model"))}
@@ -619,7 +630,7 @@ class MusicPipeline:
             return {"lead": Path(result["lead"]), "backing": Path(result["backing"])}
         split = await self._perform_stage(
             job_id, "splitting", split_fp, ("lead", "backing"), split_backing,
-            audio_outputs=("lead", "backing"), allow_silence=("backing",),
+            audio_outputs=("lead", "backing"), allow_silence=("backing",), duration=duration,
         )
         backing_info = await audio.run_blocking(audio.validate_wav, split["backing"], reject_silence=False)
         if self._cancelled(job_id):
@@ -644,6 +655,7 @@ class MusicPipeline:
             return {"lead": Path(lead_result["dry"]), "backing": backing_dry}
         clean = await self._perform_stage(
             job_id, "cleaning", clean_fp, ("lead", "backing"), clean_vocals,
+            duration=duration,
             audio_outputs=("lead", "backing"), allow_silence=("backing",) if backing_silent else (),
         )
 
@@ -664,7 +676,7 @@ class MusicPipeline:
         conversion_fp = self._stage_fingerprint(
             "voice_converting",
             await self._content_fingerprints({"lead": clean["lead"], "backing": clean["backing"]}, job_id),
-            {"settings": _fingerprint_sections({"rift": rift_settings})["rift"],
+            {"settings": _fingerprint_sections(self.settings)["rift"],
              "models": rift_models, "backing_silent": backing_silent,
              "voice_processing_version": VOICE_PROCESSING_VERSION},
         )
@@ -705,6 +717,7 @@ class MusicPipeline:
             return outputs
         converted = await self._perform_stage(
             job_id, "voice_converting", conversion_fp, voice_outputs, convert_vocals,
+            duration=duration,
             audio_outputs=("lead", "backing"), allow_silence=("backing",) if backing_silent else (),
         )
 

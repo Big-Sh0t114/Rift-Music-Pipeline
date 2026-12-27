@@ -33,7 +33,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="Check installed runtime components and models.")
     prepare = commands.add_parser("prepare", help="Prepare isolated UVR, RIFT and Netease runtimes.")
-    prepare.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    prepare.add_argument("--device", choices=("auto", "cpu", "cuda"), help="Defaults to [runtime].device.")
     prepare.add_argument(
         "--component", action="append",
         choices=("all", "control", "audio", "rift", "login", "netease"),
@@ -105,7 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command == "check":
-            report = RuntimeInstaller().check()
+            installer = RuntimeInstaller()
+            report = asyncio.run(installer.inspect_devices(installer.settings["runtime"]["device"]))
             _print(report)
             return 0 if report.get("ready") else 1
         if args.command == "prepare":

@@ -9,6 +9,8 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
+from functools import partial
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -60,6 +62,52 @@ class _StemMappingError(ValueError):
     """The prepared model's declared stems do not fit the requested stage."""
 
 
+@contextmanager
+def _defer_linear_weights(torch):
+    """Avoid keeping random Linear weights next to the full CPU checkpoint.
+
+    Only the isolated worker loads a model in this scope. Keep the RoFormer's
+    computed STFT and filter-bank buffers on CPU, unlike a full meta model.
+    """
+    nn = torch.nn
+
+    def bind(module, state, prefix, *_):
+        for name, placeholder in list(module.named_parameters(recurse=False)):
+            if not placeholder.is_meta:
+                continue
+            value = state.get(prefix + name)
+            if value is None or value.shape != placeholder.shape or value.device.type != "cpu":
+                raise ValueError(f"Invalid CPU checkpoint tensor: {prefix}{name}")
+            # Let PyTorch's normal strict state loader check the keys. Its
+            # copy becomes a no-op because the destination shares the storage.
+            setattr(module, name, nn.Parameter(value.to(dtype=placeholder.dtype), requires_grad=False))
+
+    def defer(module, name, parameter):
+        if not isinstance(module, nn.Linear) or parameter is None or name in module._parameters:
+            return None
+        if name == "weight":
+            module.register_load_state_dict_pre_hook(bind)
+        return nn.Parameter(torch.empty_like(parameter, device="meta"), requires_grad=False)
+
+    with nn.modules.module.register_module_parameter_registration_hook(defer):
+        yield
+
+
+def _prepare_pcm_mix(original, source):
+    """Pass native 44.1 kHz PCM to audio-separator without initializing a resampler."""
+    import soundfile as sf
+
+    if not isinstance(source, (str, Path)):
+        return original(source)
+    with sf.SoundFile(source) as wav:
+        if wav.samplerate != 44100 or wav.channels not in (1, 2) or wav.subtype != "PCM_16":
+            return original(source)
+        samples = wav.read(dtype="float32", always_2d=True)
+    if samples.shape[1] == 1:
+        samples = samples.repeat(2, axis=1)
+    return original(samples)
+
+
 def _inside(path: Path, root: Path) -> Path:
     resolved = path.resolve(strict=True)
     try:
@@ -80,14 +128,18 @@ class _Audio:
         self.model_sha256 = ""
         self._verified_model_assets: dict[str, Path] = {}
         self.device = "auto"
+        self.cpu_low_memory = False
         self.ffmpeg_path: Path | None = None
         self.protocol_stdout = sys.stdout
         sys.stdout = sys.stderr
 
     def start(self, settings: dict[str, Any]) -> None:
-        if set(settings) != {"model_cache", "device", "ffmpeg_path"} or settings["device"] not in {"auto", "cpu", "cuda"}:
+        if (set(settings) - {"cpu_low_memory"} != {"model_cache", "device", "ffmpeg_path"}
+                or settings["device"] not in {"auto", "cpu", "cuda"}
+                or type(settings.get("cpu_low_memory", False)) is not bool):
             raise ValueError("Invalid separator startup settings.")
         self.device = str(settings["device"])
+        self.cpu_low_memory = settings.get("cpu_low_memory", False)
         if self.device == "cpu":
             # The child has not imported Torch yet; hiding CUDA here keeps
             # both Torch and ONNX Runtime on CPU for this process lifetime.
@@ -289,7 +341,23 @@ class _Audio:
             # The optional MDX pass uses ONNX CPU on both audio envs.
             # This is independent of Torch CUDA used by the other separators.
             self.separator.onnx_execution_provider = ["CPUExecutionProvider"]
-        self.separator.load_model(model_filename=model)
+        if (self.cpu_low_memory and _MODEL_LOADERS[model][0] == "MDXC"
+                and self.separator.torch_device.type == "cpu"):
+            import torch
+
+            with _defer_linear_weights(torch):
+                self.separator.load_model(model_filename=model)
+            instance = self.separator.model_instance
+            if any(param.is_meta for param in instance.model_run.parameters()):
+                raise RuntimeError("The separator did not load all model parameters.")
+            instance.override_model_segment_size = True
+            instance.segment_size = 256
+            instance.prepare_mix = partial(_prepare_pcm_mix, instance.prepare_mix)
+        else:
+            self.separator.load_model(model_filename=model)
+            if (self.cpu_low_memory and model == DEECHO_DEREVERB_MODEL
+                    and self.separator.torch_device.type == "cpu"):
+                self.separator.model_instance.window_size = 320
         self.model = model
         self.model_identity = identity
         self.model_sha256 = model_digest

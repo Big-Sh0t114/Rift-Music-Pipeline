@@ -24,7 +24,10 @@ def main() -> int:
         # This helper reads a user-selected local checkpoint only. Meta-device
         # storage avoids allocating model weights or touching CUDA; never
         # import infer.py or pretrained modules for speaker discovery.
-        data = torch.load(checkpoint, map_location="meta", weights_only=False, mmap=True)
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        with FakeTensorMode():
+            data = torch.load(checkpoint, map_location="cpu", weights_only=False)
         hyper = data.get("hyper_parameters") if isinstance(data, dict) else None
         cfg = hyper.get("cfg") if isinstance(hyper, dict) else None
         spk2idx = cfg.get("spk2idx") if isinstance(cfg, dict) else None

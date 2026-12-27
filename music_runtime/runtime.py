@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -402,6 +403,28 @@ class MusicRuntime:
                 except (OSError, ValueError):
                     self._profile_error = True
 
+    def inference_timeout(self, stage: str, duration: float | None = None) -> int:
+        """The pipeline times the whole stage. Workers also enforce a per-request ceiling."""
+        pipeline = self.settings["pipeline"]
+        base = int(pipeline["stage_timeout_seconds"])
+        device = self.settings["runtime"]["device"]
+        if device == "auto":
+            from .installer import RuntimeInstaller
+
+            component = "rift" if stage == "voice_converting" else "audio"
+            device = RuntimeInstaller(self.settings).installed_device(component)
+        if device != "cpu":
+            return base
+        # Include both vocal tracks and model startup. Use the configured maximum
+        # for a worker called directly, since the outer job uses the decoded duration.
+        seconds = duration if duration is not None else pipeline.get("max_duration_seconds", 600)
+        factor = 60 if stage == "voice_converting" else 20
+        # Short UVR windows and repeated reads of DiT weights cost extra
+        # time on small CPU hosts, particularly when the page cache is cold.
+        if self.settings["runtime"].get("cpu_low_memory"):
+            factor *= 2
+        return max(base, math.ceil(300 + seconds * factor))
+
     def _audio_installer_fingerprint(self) -> str | None:
         try:
             from .installer import RuntimeInstaller
@@ -450,6 +473,8 @@ class MusicRuntime:
             identity_parts: list[str] = [
                 f"audio-separator-0.47.1|{filename}|{self.settings['runtime']['device']}|{audio_fingerprint or 'unprepared'}"
             ]
+            if self.settings["runtime"].get("cpu_low_memory") and self.settings["runtime"]["device"] != "cuda":
+                identity_parts.append("cpu-low-memory-v1")
             try:
                 stat = path.stat()
                 identity_parts.append(f"{stat.st_size}|{stat.st_mtime_ns}")
@@ -479,6 +504,8 @@ class MusicRuntime:
                 identity = f"rift:{path}|{stat.st_size}|{stat.st_mtime_ns}|{self.settings['runtime']['device']}"
             except OSError:
                 identity = f"rift:{path}|missing|{self.settings['runtime']['device']}"
+            if self.settings["runtime"].get("cpu_low_memory") and self.settings["runtime"]["device"] != "cuda":
+                identity += "|cpu-stream-v1"
             if role in self._voice_profiles:
                 identity += "|profile:" + self._voice_profiles[role][1]
             song_target = settings.get("song_octave_target_voice", "unknown")
@@ -521,6 +548,8 @@ class MusicRuntime:
             "cmd": "start",
             "settings": {"checkpoint": str(checkpoint), "device": self.settings["runtime"]["device"]},
         }
+        if self.settings["runtime"].get("cpu_low_memory"):
+            startup["settings"]["cpu_low_memory"] = True
         command = [str(python), "-u", str(self.worker_dir / "rift_worker.py"), "--source", str(source), "--runtime-dir", str(self.runtime_dir)]
         self._ready_response = await self._rift.start(command, source, startup)
 
@@ -711,6 +740,7 @@ class MusicRuntime:
                     "settings": {
                         "model_cache": str(self.runtime_dir / "models" / "uvr"),
                         "device": self.settings["runtime"]["device"],
+                        "cpu_low_memory": self.settings["runtime"].get("cpu_low_memory", False),
                         "ffmpeg_path": str(ffmpeg),
                     },
                 }
@@ -719,7 +749,7 @@ class MusicRuntime:
             request = {"cmd": "separate", "input": str(source), "output_dir": str(target), "kind": kind, "model": model}
             if refinement:
                 request["refinement_model"] = refinement
-            response = await self._audio.request(request)
+            response = await self._audio.request(request, timeout=self.inference_timeout("separating"))
             paths = response.get("stems")
             if not isinstance(paths, dict):
                 raise PipelineError("worker_invalid_response", "The separator returned an invalid stem map.")
@@ -824,6 +854,7 @@ class MusicRuntime:
                         # an explicit manual displacement.
                         "song_detection_backing_manual_shift": int(rift.get("backing_key_shift", 0)),
                         "infer_steps": int(rift["infer_steps"]),
+                        "cpu_optimized": rift.get("cpu_optimized", True),
                         "ds_cfg_strength": float(rift["ds_cfg_strength"]),
                         "spk_cfg_strength": float(rift["spk_cfg_strength"]),
                         "cfg_rescale": float(rift.get("cfg_rescale", 0.7)),
@@ -850,7 +881,7 @@ class MusicRuntime:
                     "input": str(source),
                     "output": str(target),
                 },
-                timeout=float(self.settings["pipeline"]["stage_timeout_seconds"]),
+                timeout=self.inference_timeout("voice_converting"),
             )
             path = _under(Path(str(response.get("path", ""))), self.runtime_dir, must_exist=True)
             if not path.is_file() or path.stat().st_size > MAX_AUDIO_BYTES:
