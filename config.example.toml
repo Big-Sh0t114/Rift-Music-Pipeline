@@ -27,6 +27,8 @@ backing_key_shift = 0
 # inference shifts with pitch restored before mixing.
 song_octave_shift = 0
 infer_steps = 38
+# CPU only, including auto on CPU. Cap steps at 16 and retry only severe failures.
+cpu_optimized = true
 ds_cfg_strength = 0.1
 spk_cfg_strength = 0.55
 cfg_rescale = 0.7
@@ -61,6 +63,10 @@ lead_gain = 1.0
 backing_gain = 0.7
 
 [runtime]
+# auto probes the visible CUDA devices on every prepared start. Pin cpu or cuda to override.
 device = "auto"
+# Shorter UVR windows and streamed RIFT weights on CPU. Allow extra disk I/O and time.
+cpu_low_memory = false
 rift_source = ""
+# Leave blank to manage the interpreter. External environments are never modified.
 rift_python = ""

@@ -1,8 +1,27 @@
 # NachoBot Music Runtime
 
-Standalone music production service for a GPU host. It searches and resolves Netease tracks, downloads and converts audio, runs UVR separation and RIFT-SVC conversion, mixes the WAV output, and stores durable jobs and artifacts. It does not import NachoBot Core, send messages, or write to the bot's music catalog.
+Standalone music production service for a CPU or GPU host. It searches and resolves Netease tracks, downloads and converts audio, runs UVR separation and RIFT-SVC conversion, mixes the WAV output, and stores durable jobs and artifacts. It does not import NachoBot Core, send messages, or write to the bot's music catalog.
 
 ## Host setup
+
+### Automatic device selection
+
+On memory-constrained CPU hosts, set `cpu_low_memory = true` under `[runtime]` and restart the service. This opt-in setting applies when the selected device is CPU, including through `auto`.
+
+- UVR loads RoFormer linear weights directly from the checkpoint, reads native 44.1 kHz PCM without resampling, and processes 256-frame windows. De-echo uses 320-frame windows. Shorter windows can affect separation quality.
+- RIFT reads the checkpoint index, maps one DiT block at a time, and releases the pitch and ContentVec networks between calls. This keeps the selected inference steps and QA policy. Use the pinned PyTorch environment and a trusted, uncompressed PyTorch ZIP checkpoint with contiguous weights on a fast local drive. Keep it available and unchanged throughout conversion. Repeated weight reads can increase processing time.
+
+This setting does not impose a memory limit. Allow headroom for the service, other processes, long tracks, and different model sizes. CUDA inference retains its usual model loader.
+
+The CPU preset is enabled by default. When RIFT loads on CPU, including through `auto`, it uses at most 16 inference steps and preserves lower configured values. Adaptive processing keeps timbre segmentation and QA. It retries invalid output or a loss of more than 35% of voiced frames and skips extra register rescue renders. This can leave local pitch errors audible. Set `[rift].cpu_optimized = false` to restore the full step budget and retry policy. CUDA keeps the configured quality settings. Both presets use the same UVR models.
+
+On CPU, `[pipeline].stage_timeout_seconds` is a minimum for inference. Each separation or cleaning stage gets at least 300 seconds plus 20 times the decoded song duration. The combined lead and backing conversion stage gets at least 300 seconds plus 60 times that duration. With `cpu_low_memory` enabled, these multipliers increase to 40 and 120 respectively to allow for the extra processing and disk reads. Download, decoding, mixing and CUDA time limits stay unchanged.
+
+With `[runtime].device = "auto"`, each preparation checks visible CUDA devices through the driver, then runs a small Torch calculation in each inference environment. UVR and RIFT use the same selected device. No visible CUDA device or a failed CUDA calculation selects CPU. Memory exhaustion, download failures and checksum errors stop preparation with an error. The service does not switch devices in the middle of a song.
+
+The installer reuses verified environments and stages replacements when the device, dependency lock or installed packages change. UVR has separate CPU and CUDA locks. RIFT uses its frozen upstream project with cu128 wheels on CUDA. On CPU it skips those two wheels and installs hash-pinned CPU builds of Torch and torchaudio. A configured external RIFT Python is read-only. If it is incompatible, preparation builds a managed interpreter. Clear `rift_python` before running the service to use that interpreter.
+
+Set `device = "cpu"` to force CPU or `device = "cuda"` to require a usable NVIDIA device. For long CPU jobs, consider increasing `[pipeline].stage_timeout_seconds`. The `prepare --device` option overrides the configuration for that invocation only. Use `check` to probe the configured device without installing anything.
 
 The bundled installer and pinned runtime currently target **Windows x64 with Python 3.11.14**. The Netease API uses the pinned Node 24.11.1 Windows x64 archive, and the managed FFmpeg path is `ffmpeg.exe`. The CPU and CUDA audio locks and the RIFT `uv.lock` are included for reproducible preparation. Select `--device cuda` on a compatible NVIDIA host. The HTTP application is built on `aiohttp`, but the checked-in installer does not provide a supported Linux or macOS preparation path; treat those hosts as unverified until each provider, FFmpeg, UVR, and RIFT runtime is prepared independently.
 
@@ -20,11 +39,11 @@ This default data directory is separate from NachoBot's existing `.runtime\mus_l
 
 ## Prepare and log in
 
-Run these commands on the GPU host. Preparation can download large model and runtime files; it is explicit and does not run during import or test startup.
+Run these commands on the pipeline host for manual setup. Preparation can download large model and runtime files.
 
 ```powershell
 python scripts/manage.py check
-python scripts/manage.py prepare --device cuda
+python scripts/manage.py prepare
 python scripts/manage.py prepare-phrases
 python scripts/manage.py prepare-octave-probe  # only when enabling optional probe QA
 python scripts/manage.py login
@@ -78,6 +97,12 @@ The adaptive phrase path uses speaker profiles and explicit pitch ranges for con
 
 With adaptive phrase processing and `allow_octave_jump = true`, the lead can compare short renders at 0, ±5, and ±12 semitones across the song. Fourths affect only vocal inference. Rubber Band restores the vocal pitch before audition and mixing. The accompaniment enters the mix at source pitch. Candidates must retain the intended pitch and voiced continuity and show consistent periodicity or target voice improvement. The pipeline saves the decision for backing and cache reuse. QA records both the final `song_octave_shift` and the temporary `song_inference_shift`. Fourths require a Rubber Band-capable FFmpeg.
 
+The automatic comparison scans four-second windows for sustained low and high notes and also samples across the timeline. With a speaker range, a candidate is rejected when it increases the pooled out-of-range penalty by at least 1.5 weighted semitones and increases it by at least one semitone in two thirds of reliable phrases. See `song_octave_trials.candidates.*.register_risk`. If fewer than four previews qualify, the original whole-song range decision stands.
+
+Adaptive phrase processing checks the requested final pitch even when the output stays voiced. A sliding 400 ms window needs at least 250 ms of confident source voicing. The worker retries severe local pitch loss, including octave errors, and compares large automatic virtual lifts (four or five semitones) against direct inference. Direct inference can win with at least 1.5 dB of paired periodicity improvement while preserving pitch and voicing. This comparison adds up to one render per eligible section.
+
+With domain alignment enabled, persistent out-of-range errors can trigger a four-semitone inference adjustment toward the speaker range. A lowered octave can also try eight semitones of support. Rubber Band reverses the adjustment before scoring. Severe local failures can use RMVPE alone when the F0 ensemble drops a note. The existing upper-octave recovery also covers individual +12 phrases. These retries retain the requested musical shift. Inspect `pitch_before_retry`, `pitch_after_retry`, `pitch_faults`, `direct_periodicity`, and `domain_register_rescue` in each section. The section measurements precede fades and mastering. Residual faults set `needs_review` for listening.
+
 Set `[rift].song_octave_target_voice` once for a target preset to `female` or `male` to use acoustic voice matching in the automatic comparison. It uses the same prepared model bundle as octave-probe QA. A change requires repeatable improvement toward the target across rendered excerpts and must pass the pitch and voiced-continuity checks. The default `unknown` uses periodicity and pitch evidence alone. Missing classifier assets leave that evidence-based comparison available. The labels describe acoustic model output.
 
 The optional `[rift].octave_probe` defaults to `false`. When enabled for a configured lead voice, it runs only on the eligible adaptive, phrase-sliced, domain-aligned automatic route with octave jumps enabled and no manual/global shift. Prepare its separate, SHA-pinned Essentia ONNX bundle explicitly with `python scripts/manage.py prepare-octave-probe`; the CPU ONNX Runtime package is reused from `prepare-phrases`. No startup download is performed. If the optional models are missing, corrupt, or fail to load, the normal conversion still completes and QA records a short unavailable reason.
@@ -115,5 +140,7 @@ Set `[rift].lead_voice_profile` or `[rift].backing_voice_profile` to that JSON p
 Each voiced cluster gets broad spectral matching limited to ±6 dB, voiced loudness conditioning around −18 LUFS, and soft ContentVec alignment. Clusters with larger spectral drift use weaker source detail guidance and stronger target speaker guidance. Phrase-local domain planning uses the profile's `[P10, median, P90]` range. Retained high octaves use version 2 P95 as the upper reference and use `P90 + 2` as the estimate for version 1 profiles and explicit pitch ranges. QA records the pitch tails, spectral drift, EQ, ContentVec weight, guidance, final shift, virtual lift, and formant ratio.
 
 ## Bounded verification
+
+Run `python -m unittest discover -s tests -v` in the RIFT Python environment for synthetic register, excerpt selection, and recovery tests.
 
 The standalone unit and API checks use temporary data directories, fake providers, and small local WAV fixtures. They do not download models, contact Netease, load checkpoints, or run GPU inference. `check` and `prepare` on the target Windows GPU host are required to validate its actual CUDA, UVR, RIFT checkpoint, Netease API, and login state.

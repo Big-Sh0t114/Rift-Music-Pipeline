@@ -1,0 +1,3 @@
+# Windows x64, CPython 3.11. Replace only the two cu128 wheels in the frozen upstream lock.
+torch==2.9.0+cpu --hash=sha256:389e1e0b8083fd355f7caf5ba82356b5e01c318998bd575dbf2285a0d8137089
+torchaudio==2.9.0+cpu --hash=sha256:cfd6e9d9bb2215bf301e81a91018e1a2af9ed67fe778a2162cfbb6f8d7394fbd

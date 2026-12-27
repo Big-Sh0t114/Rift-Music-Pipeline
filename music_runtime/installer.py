@@ -32,6 +32,8 @@ from .workers.vocal_split import BACKING_REFINEMENT_MODEL, BACKING_REFINEMENT_SH
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = PLUGIN_DIR / "runtime-manifest.json"
+DEVICE_PROBE = PLUGIN_DIR / "scripts" / "probe_device.py"
+RIFT_CPU_LOCK = PLUGIN_DIR / "runtime_specs" / "rift" / "cpu.lock.txt"
 _SAFE_STATUS = {"missing", "preparing", "ready", "partial", "failed", "cancelled"}
 _COMPONENTS = ("audio", "rift", "login", "netease")
 _STALE_LOCK_SECONDS = 60
@@ -255,6 +257,9 @@ class RuntimeInstaller:
         self._prepare_started_at: float | None = None
         self._prepare_device = str(self.settings.get("runtime", {}).get("device", "auto"))
         self._prepare_components: dict[str, Any] = {}
+        self._invalid_envs: set[str] = set()
+        self._managed_rift_override = False
+        self._device_reason = ""
 
     @property
     def fingerprint(self) -> str:
@@ -408,10 +413,12 @@ class RuntimeInstaller:
             "login": self._check_login(),
             "netease": self._check_netease(),
         }
-        fingerprints = self._component_fingerprints(str(self.settings.get("runtime", {}).get("device", "auto")))
+        fingerprints = self._component_fingerprints(self._prepare_device)
         ready = all(bool(item.get("ready")) for item in components.values())
         return {
             "ready": ready,
+            "device": self._prepare_device,
+            "device_reason": self._device_reason,
             "components": components,
             "fingerprint": self.fingerprint,
             "fingerprints": fingerprints,
@@ -419,11 +426,13 @@ class RuntimeInstaller:
 
     async def prepare(
         self,
-        device: str = "auto",
+        device: str | None = None,
         *,
         components: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Prepare selected components; no install runs before this explicit call."""
+        if device is None:
+            device = self.settings["runtime"]["device"]
         if device not in {"auto", "cpu", "cuda"}:
             raise PipelineError("invalid_device", "Choose auto, cpu, or cuda for runtime preparation.")
         selected = self._normalize_components(components)
@@ -434,35 +443,11 @@ class RuntimeInstaller:
         await lock.acquire()
         self._prepare_started_at = time.time()
         try:
-            resolved_device = await self._resolve_device(device) if "audio" in selected else device
-            current = self.check()
-            self._prepare_device = resolved_device
-            self._prepare_components = current["components"]
-            self._write_status("preparing", "validation", 0, resolved_device, current["components"], detail="正在检查受管环境和已缓存组件。")
-            if any(item[2] for item in _worker_markers(self.runtime_dir)):
-                # Existing active workers may finish normally; activation waits for a restart.
-                if any(component in selected and not current["components"][component]["ready"] for component in {"audio", "rift"}):
-                    raise PipelineError("runtime_in_use", "Stop active music jobs before replacing their runtime.")
-
-            steps = [
-                ("netease", "netease", 0),
-                ("login", "login", 0),
-                ("audio", "audio", 0),
-                ("rift", "rift", 0),
-            ]
-            for component, stage, progress in steps:
-                if component not in selected:
-                    continue
-                snapshot = self.check()["components"][component]
-                if snapshot.get("ready") and not (component == "audio" and resolved_device != snapshot.get("device")):
-                    continue
-                self._prepare_components = self.check()["components"]
-                self._write_status("preparing", stage, progress, resolved_device, self._prepare_components, detail=f"正在准备 {component} 组件。")
-                await self._prepare_component(component, resolved_device)
-
-            report = self.check()
+            inference = bool({"audio", "rift"}.intersection(selected))
+            self._write_prepare_progress("validation", "正在检测硬件和已安装的推理环境。" if inference else "正在检查网易云组件。")
+            report = await self._resolve_environments(device, selected, install=True)
             state = "ready" if report["ready"] else "partial"
-            self._write_status(state, "complete" if state == "ready" else "waiting_for_components", 100, resolved_device, report["components"], fingerprints=report["fingerprints"])
+            self._write_status(state, "complete" if state == "ready" else "waiting_for_components", 100, self._prepare_device, report["components"], fingerprints=report["fingerprints"])
             return {"state": state, **report}
         except asyncio.CancelledError:
             await self._terminate_children()
@@ -482,6 +467,21 @@ class RuntimeInstaller:
             lock.release()
             self._prepare_task = None
             self._prepare_started_at = None
+
+    async def _prepare_selected(self, device: str, selected: Sequence[str]) -> dict[str, Any]:
+        current = await self._inspect_devices(device, selected)
+        self._prepare_components = current["components"]
+        missing = {name for name in selected if not self._prepare_components[name]["ready"]}
+        if not missing:
+            return current
+        if missing.intersection({"audio", "rift"}):
+            self._assert_no_active_workers()
+        for name in ("netease", "login", "audio", "rift"):
+            if name not in missing:
+                continue
+            self._write_prepare_progress(name, f"正在准备 {name} 组件（{self._prepare_device}）。")
+            await self._prepare_component(name, self._prepare_device)
+        return await asyncio.to_thread(self.check)
 
     async def close(self) -> None:
         """Cancel and reap only subprocesses created by this installer instance."""
@@ -549,6 +549,13 @@ class RuntimeInstaller:
         if configured in {"cpu", "cuda"}:
             return str(configured)
         return self._installed_audio_device()
+
+    def installed_device(self, component: str) -> str:
+        if component == "audio":
+            return self._installed_audio_device()
+        record = self._read_install_record().get(component)
+        device = record.get("device") if isinstance(record, dict) else None
+        return device if device in ("cpu", "cuda") else "auto"
 
     def _installed_audio_device(self) -> str:
         """Resolve auto from durable audio component metadata, never the last global status."""
@@ -618,13 +625,78 @@ class RuntimeInstaller:
         )
 
     async def _resolve_device(self, requested: str) -> str:
-        if requested != "auto":
-            return requested
-        if os.name == "nt" and shutil.which("nvidia-smi"):
-            result = await self._run_capture(["nvidia-smi", "-L"], timeout=4, allow_failure=True)
-            if result.returncode == 0 and result.stdout.strip():
-                return "cuda"
+        if requested == "cpu":
+            return "cpu"
+        result = await self._run_capture([sys.executable, "-I", "-B", str(DEVICE_PROBE), "hardware"], timeout=20)
+        if result.stdout.strip() == "cuda":
+            return "cuda"
+        if result.stdout.strip() != "cpu":
+            raise PipelineError("device_probe_failed", "硬件检测未返回有效结果。")
+        if requested == "cuda":
+            raise PipelineError("cuda_unavailable", "无法初始化 CUDA 设备，请检查驱动和 CUDA_VISIBLE_DEVICES。")
         return "cpu"
+
+    async def _probe_torch(self, python: Path, component: str, device: str) -> str:
+        result = await self._run_capture(
+            [str(python), "-I", "-B", str(DEVICE_PROBE), component, device], timeout=120, allow_failure=True
+        )
+        outcome = result.stdout.strip() if not result.returncode else "invalid"
+        if outcome == "busy":
+            raise PipelineError("device_busy", f"{component} 运算验证时内存或显存不足，请释放资源后重试。")
+        if outcome == "cuda_unusable":
+            raise PipelineError("cuda_unusable", f"{component} 无法在当前 GPU 上执行 CUDA 运算。")
+        return outcome
+
+    async def _verify_staged(self, python: Path, component: str, device: str) -> None:
+        if await self._probe_torch(python, component, device) != "ok":
+            raise PipelineError("runtime_environment_invalid", f"{component} 新环境未通过 {device} 运算验证。")
+
+    async def inspect_devices(self, requested: str, selected: Sequence[str] = _COMPONENTS) -> dict[str, Any]:
+        """Probe only inference components. A login-only prepare never initializes the GPU."""
+        return await self._resolve_environments(requested, selected, install=False)
+
+    async def _resolve_environments(
+        self, requested: str, selected: Sequence[str], *, install: bool,
+    ) -> dict[str, Any]:
+        action = self._prepare_selected if install else self._inspect_devices
+        try:
+            return await action(requested, selected)
+        except PipelineError as exc:
+            if requested != "auto" or exc.code != "cuda_unusable":
+                raise
+            if install:
+                self._write_prepare_progress("fallback", "CUDA 实际运算失败，正在切换到 CPU 环境。")
+            report = await action("cpu", selected)
+            self._device_reason = report["device_reason"] = "cuda_unusable"
+            return report
+
+    async def _inspect_devices(self, requested: str, selected: Sequence[str]) -> dict[str, Any]:
+        self._invalid_envs.clear()
+        self._managed_rift_override = False
+        self._prepare_device = requested
+        self._device_reason = ""
+        if {"audio", "rift"}.intersection(selected):
+            device = self._prepare_device = await self._resolve_device(requested)
+            self._device_reason = "configured"
+            if requested == "auto":
+                self._device_reason = "cuda_visible" if device == "cuda" else "no_cuda"
+            for name in ("audio", "rift"):
+                if name not in selected:
+                    continue
+                if self._prepare_started_at is not None:
+                    self._write_prepare_progress("probing_device", f"正在检查 {name} 的 {device.upper()} 运算环境。")
+                override = self.settings["runtime"].get("rift_python") if name == "rift" else None
+                if override:
+                    path = Path(override).expanduser()
+                    valid = await asyncio.to_thread(self._validate_rift_environment, path)
+                    if valid and await self._probe_torch(path, name, device) == "ok":
+                        continue
+                    # Never install packages into a user-owned interpreter.
+                    self._managed_rift_override = True
+                python = self._python_executable(self.runtime_dir / "envs" / name)
+                if python.is_file() and await self._probe_torch(python, name, device) != "ok":
+                    self._invalid_envs.add(name)
+        return await asyncio.to_thread(self.check)
 
     async def _prepare_component(self, component: str, device: str) -> None:
         if component == "netease":
@@ -634,7 +706,7 @@ class RuntimeInstaller:
         elif component == "audio":
             await self._prepare_audio(device)
         elif component == "rift":
-            await self._prepare_rift()
+            await self._prepare_rift(device)
 
     def _uv_exe(self) -> str:
         uv = shutil.which("uv")
@@ -719,6 +791,8 @@ class RuntimeInstaller:
             self._write_prepare_progress("validating_environment", f"正在校验 {name} 环境中的必需 Python 包。")
             if not self._validate_environment(stage_python, required_distributions):
                 raise PipelineError("runtime_environment_invalid", f"The staged {name} environment did not pass package validation.")
+            if name == "audio":
+                await self._verify_staged(stage_python, name, "cpu" if torch_backend == "cpu" else "cuda")
             self._assert_no_active_workers()
             target = envs / name
             self._activate_directory(
@@ -727,12 +801,15 @@ class RuntimeInstaller:
                 validator=lambda path: self._validate_environment(self._python_executable(path), required_distributions),
             )
             active_python = self._python_executable(target)
+            self._invalid_envs.discard(name)
             self._write_install_record(name, {"ready": True, "lock_sha256": hashlib.sha256(lockfile.read_bytes()).hexdigest(), "python_version": self.manifest["python"]["version"]})
             return active_python
         finally:
             self._remove_owned_directory(stage)
 
     def _environment_ready(self, name: str, lock_relative: str, required: Sequence[str]) -> bool:
+        if name in self._invalid_envs:
+            return False
         env_dir = self.runtime_dir / "envs" / name
         python = self._python_executable(env_dir)
         if not python.is_file():
@@ -953,8 +1030,7 @@ class RuntimeInstaller:
             await asyncio.gather(*(self._stop_process(child) for child in children), return_exceptions=True)
 
     def _check_audio(self) -> dict[str, Any]:
-        configured_device = str(self.settings.get("runtime", {}).get("device", "auto"))
-        selected_device = self._audio_fingerprint_device(configured_device)
+        selected_device = self._audio_fingerprint_device(self._prepare_device)
         lock_relative = (
             self.manifest.get("audio", {}).get("locks", {}).get(selected_device)
             if selected_device in {"cpu", "cuda"}
@@ -1041,18 +1117,23 @@ class RuntimeInstaller:
     def _check_rift(self) -> dict[str, Any]:
         runtime = self.settings.get("runtime", {})
         source_value = runtime.get("rift_source") or self.runtime_dir / "source" / "RIFT-SVC"
-        python_value = runtime.get("rift_python") or self._python_executable(self.runtime_dir / "envs" / "rift")
+        python_override = runtime.get("rift_python") if not self._managed_rift_override else None
+        python_value = python_override or self._python_executable(self.runtime_dir / "envs" / "rift")
         source = Path(source_value).expanduser()
         python = Path(python_value).expanduser()
         source_ready = self._rift_source_ready(source)
         python_ready = self._validate_rift_environment(python)
-        python_override = bool(runtime.get("rift_python"))
         if python_override:
             # Overrides are read-only inputs; their environment fingerprint is validated, never repaired here.
             env_ready = python_ready
         else:
             env_ready = python_ready and self._rift_environment_record_ready()
-        return {"ready": bool(source_ready and env_ready), "source_ready": bool(source_ready), "environment_ready": bool(env_ready), "external_override": bool(runtime.get("rift_source") or python_override)}
+        return {
+            "ready": bool(source_ready and env_ready), "source_ready": bool(source_ready),
+            "environment_ready": bool(env_ready), "device": self._prepare_device,
+            "external_override": bool(runtime.get("rift_source") or python_override),
+            "managed_python_fallback": self._managed_rift_override,
+        }
 
     def _rift_source_ready(self, source: Path) -> bool:
         pinned = str(self.manifest["rift"]["commit"])
@@ -1079,14 +1160,21 @@ class RuntimeInstaller:
     def _rift_environment_record_ready(self) -> bool:
         installation = self._read_install_record()
         record = installation.get("rift")
+        if not isinstance(record, dict) or "rift" in self._invalid_envs:
+            return False
+        # Legacy managed installations used the upstream cu128 lock exclusively.
+        device = record.get("device", "cuda")
+        if device not in ("cpu", "cuda") or self._prepare_device not in ("auto", device):
+            return False
         lock = PLUGIN_DIR / str(self.manifest["rift"]["lock"])
         try:
             lock_hash = hashlib.sha256(lock.read_bytes()).hexdigest()
+            if device == "cpu" and (not RIFT_CPU_LOCK.is_file() or record.get("cpu_lock_sha256") != _sha256(RIFT_CPU_LOCK)):
+                return False
         except OSError:
             return False
         return (
-            isinstance(record, dict)
-            and record.get("lock_sha256") == lock_hash
+            record.get("lock_sha256") == lock_hash
             and record.get("python_version") == self.manifest["python"]["version"]
             and installation.get("fingerprint") == self.fingerprint
         )
@@ -1264,10 +1352,12 @@ class RuntimeInstaller:
             os.replace(temporary, ffmpeg_target)
         self._write_install_record("audio", {"ready": True, "lock_sha256": hashlib.sha256((PLUGIN_DIR / lock).read_bytes()).hexdigest(), "device": resolved, "audio_separator_version": self.manifest["audio"]["audio_separator"]["version"]})
 
-    async def _prepare_rift(self) -> None:
+    async def _prepare_rift(self, device: str) -> None:
         runtime = self.settings.get("runtime", {})
         external_source = Path(runtime["rift_source"]).expanduser() if runtime.get("rift_source") else None
-        external_python = Path(runtime["rift_python"]).expanduser() if runtime.get("rift_python") else None
+        external_python = None
+        if runtime.get("rift_python") and not self._managed_rift_override:
+            external_python = Path(runtime["rift_python"]).expanduser()
         managed_source = _under_runtime(self.runtime_dir / "source" / "RIFT-SVC", self.runtime_dir)
         managed_python = self._python_executable(self.runtime_dir / "envs" / "rift")
 
@@ -1296,7 +1386,7 @@ class RuntimeInstaller:
             if external_python is None and not (
                 self._validate_rift_environment(python_value) and self._rift_environment_record_ready()
             ):
-                python_stage = await self._prepare_rift_environment(source_project)
+                python_stage = await self._prepare_rift_environment(source_project, device)
 
             self._assert_no_active_workers()
             if source_stage is not None:
@@ -1309,12 +1399,15 @@ class RuntimeInstaller:
                     validator=lambda env_dir: self._validate_rift_environment(self._python_executable(env_dir)),
                 )
                 python_stage = None
+                self._invalid_envs.discard("rift")
                 lock = PLUGIN_DIR / str(self.manifest["rift"]["lock"])
                 self._write_install_record(
                     "rift",
                     {
                         "ready": True,
                         "commit": str(self.manifest["rift"]["commit"]),
+                        "device": device,
+                        "cpu_lock_sha256": _sha256(RIFT_CPU_LOCK) if device == "cpu" else None,
                         "lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
                         "python_version": self.manifest["python"]["version"],
                     },
@@ -1363,7 +1456,7 @@ class RuntimeInstaller:
         if not self._rift_source_ready(stage):
             raise PipelineError("rift_source_validation_failed", "The pinned RIFT source did not pass revision and asset checks.")
 
-    async def _prepare_rift_environment(self, source_project: Path) -> Path:
+    async def _prepare_rift_environment(self, source_project: Path, device: str) -> Path:
         rift = self.manifest["rift"]
         lock = PLUGIN_DIR / str(rift["lock"])
         source_lock = source_project / "uv.lock"
@@ -1385,10 +1478,17 @@ class RuntimeInstaller:
         try:
             await self._run([uv, "venv", "--python", str(base_python), str(stage)], env=child_env, timeout=120)
             stage_python = self._python_executable(stage)
+            self._write_prepare_progress("rift_dependencies", f"正在安装 RIFT 的 {device} 依赖。")
+            skip_cuda = []
+            if device == "cpu":
+                if not RIFT_CPU_LOCK.is_file():
+                    raise PipelineError("runtime_lock_missing", "The RIFT CPU wheel lock is missing.")
+                skip_cuda = ["--no-install-package", "torch", "--no-install-package", "torchaudio"]
             await self._run(
                 [
                     uv,
                     "sync",
+                    *skip_cuda,
                     "--project",
                     str(source_project),
                     "--frozen",
@@ -1413,8 +1513,15 @@ class RuntimeInstaller:
                 env=child_env,
                 timeout=_COMMAND_TIMEOUT,
             )
+            if device == "cpu":
+                await self._run(
+                    [uv, "pip", "install", "--python", str(stage_python), "--torch-backend", "cpu",
+                     "--no-deps", "--require-hashes", "-r", str(RIFT_CPU_LOCK)],
+                    env=child_env, timeout=_COMMAND_TIMEOUT,
+                )
             if not self._validate_rift_environment(stage_python):
                 raise PipelineError("rift_environment_invalid", "The staged pinned RIFT environment did not pass package validation.")
+            await self._verify_staged(stage_python, "rift", device)
             return stage
         except BaseException:
             self._remove_owned_directory(stage)

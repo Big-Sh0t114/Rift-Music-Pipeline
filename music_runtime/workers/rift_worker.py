@@ -30,6 +30,13 @@ DEFAULT_SLICER = {
 }
 
 
+def _inference_settings(rift: dict[str, Any], device_type: str) -> dict[str, Any]:
+    # Resolve auto against the loaded model, including external Python environments.
+    optimized = device_type == "cpu" and rift.get("cpu_optimized", True)
+    steps = int(rift["infer_steps"])
+    return {**rift, "cpu_optimized": optimized, "infer_steps": min(steps, 16) if optimized else steps}
+
+
 def _inside(path: Path, root: Path) -> Path:
     resolved = path.expanduser().resolve(strict=True)
     try:
@@ -40,7 +47,8 @@ def _inside(path: Path, root: Path) -> Path:
 
 
 class _Rift:
-    def __init__(self, source: Path, runtime_dir: Path):
+    def __init__(self, source: Path, runtime_dir: Path, *, cpu_low_memory: bool = False):
+        self.cpu_low_memory = cpu_low_memory
         self.source = source.resolve(strict=True)
         self.runtime_dir = runtime_dir.resolve(strict=True)
         sys.path.insert(0, str(self.source))
@@ -48,6 +56,12 @@ class _Rift:
         # Upstream infer.py uses click/tqdm on stdout. Keep the JSON-lines
         # protocol on the original stream and redirect model chatter to stderr.
         sys.stdout = sys.stderr
+        if cpu_low_memory:
+            # Configure CPU allocators before importing torch in this child.
+            # Otherwise freed workspaces can remain committed across songs.
+            os.environ.setdefault("MIMALLOC_PURGE_DELAY", "0")
+            os.environ.setdefault("MKL_DISABLE_FAST_MM", "1")
+            os.environ.setdefault("ONEDNN_PRIMITIVE_CACHE_CAPACITY", "0")
         import torch
         import soundfile as sf
         import librosa
@@ -88,12 +102,27 @@ class _Rift:
         # for the explicitly selected local checkpoint.
         original_load = self.torch.load
 
-        def load_trusted_checkpoint(*args, **kwargs):
-            kwargs.setdefault("weights_only", False)
-            return original_load(*args, **kwargs)
+        def load_checkpoint(file, *args, **kwargs):
+            if isinstance(file, (str, Path)) and Path(file).resolve() == path:
+                kwargs.setdefault("weights_only", False)
+            # The pinned RMVPE checkpoint contains cuda:0 storages. Upstream
+            # calls torch.load without map_location before moving the model.
+            if device == "cpu" and not args:
+                kwargs.setdefault("map_location", "cpu")
+            return original_load(file, *args, **kwargs)
 
-        self.infer.torch.load = load_trusted_checkpoint
-        self.bundle = self.infer.load_models(str(path), self.torch.device(device), use_fp16=device != "cpu")
+        self.infer.torch.load = load_checkpoint
+        try:
+            if device == "cpu" and self.cpu_low_memory:
+                if __package__:
+                    from .rift_low_memory import load_models
+                else:
+                    from rift_low_memory import load_models
+                self.bundle = load_models(self.infer, path)
+            else:
+                self.bundle = self.infer.load_models(str(path), self.torch.device(device), use_fp16=device != "cpu")
+        finally:
+            self.infer.torch.load = original_load
         # Upstream NsfHifiGAN lazily constructs its inner Generator in
         # forward(). Its constructor chooses CUDA when CUDA is available even
         # when load_models later moves the wrapper to CPU, so align the lazy
@@ -136,6 +165,7 @@ class _Rift:
             "spk_cfg_strength", "batch_size", "robust_f0", "device",
         }
         optional = {
+            "cpu_optimized",
             "adaptive_quality", "timbre_slicing", "pitch_range", "cfg_rescale", "voice_profile",
             "domain_alignment", "domain_formants", "allow_octave_jump", "domain_ffmpeg", "song_octave_shift",
             "song_detection_backing_manual_shift", "octave_probe", "octave_probe_target_voice",
@@ -157,7 +187,7 @@ class _Rift:
         if song_octave_shift and int(rift["key_shift"]):
             raise ValueError("A song octave shift cannot be combined with a nonzero manual key shift.")
         for flag in ("adaptive_quality", "timbre_slicing", "domain_alignment", "domain_formants", "allow_octave_jump",
-                     "song_fourth_available"):
+                     "song_fourth_available", "cpu_optimized"):
             if flag in rift and type(rift[flag]) is not bool:
                 raise ValueError(f"The voice conversion setting {flag} must be true or false.")
         if "octave_probe" in rift and type(rift["octave_probe"]) is not bool:
@@ -229,6 +259,7 @@ class _Rift:
         if not self.np.isfinite(mono).all():
             raise ValueError("The source audio contains invalid samples.")
         device = next(self.bundle[0].parameters()).device
+        rift = _inference_settings(rift, device.type)
         encoder = self.bundle[3]
         if profile is not None:
             if not adaptive:
@@ -311,6 +342,7 @@ class _Rift:
                 adaptive_settings["key_shift"] = int(rift["key_shift"]) + song_octave_shift
                 adaptive_settings["song_octave_shift"] = 0
             else:
+                adaptive_settings["_preserve_trial_rng"] = self._preserve_probe_rng
                 # This internal flag is derived from the job role and both
                 # manual overrides; callers cannot enable it on backing or
                 # create a lead-only shift when backing has its own override.
@@ -338,6 +370,8 @@ class _Rift:
                 adaptive_settings,
                 phrase_models=self.phrase_models, content_features=content_features if profile else None,
             )
+            if rift["cpu_optimized"]:
+                report.update(cpu_optimized=True, infer_steps=rift["infer_steps"])
         else:
             segments = self.infer.Slicer(sr=44100, **DEFAULT_SLICER).slice(mono)
             if not segments:
@@ -420,7 +454,7 @@ class _Rift:
 
     @contextmanager
     def _preserve_probe_rng(self):
-        """Restore process RNG streams after shadow-only candidate inference."""
+        """Keep optional comparison renders from changing subsequent inference."""
         python_state = random.getstate()
         numpy_state = self.np.random.get_state()
         torch_cpu_state = self.torch.get_rng_state()
@@ -529,7 +563,6 @@ def serve(source: Path, runtime_dir: Path) -> int:
     protocol_stdout = sys.stdout
     try:
         runtime_root = runtime_dir.resolve(strict=True)
-        service = _Rift(source, runtime_root)
         startup_line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
         if len(startup_line) > MAX_REQUEST_BYTES:
             _response(protocol_stdout, {"ok": False, "code": "request_too_large", "message": "Worker request too large."})
@@ -538,8 +571,10 @@ def serve(source: Path, runtime_dir: Path) -> int:
         if startup.get("cmd") != "start" or set(startup) != {"cmd", "settings"}:
             raise ValueError("Invalid worker startup request.")
         settings = startup["settings"]
-        if set(settings) != {"checkpoint", "device"}:
+        low_memory = settings.get("cpu_low_memory", False)
+        if set(settings) - {"cpu_low_memory"} != {"checkpoint", "device"} or type(low_memory) is not bool:
             raise ValueError("Invalid worker startup settings.")
+        service = _Rift(source, runtime_root, cpu_low_memory=low_memory and settings["device"] != "cuda")
         service.load(str(settings["checkpoint"]), str(settings["device"]))
         _response(protocol_stdout, {"ok": True, "ready": True, "speakers": service.speakers()})
         while True:

@@ -18,8 +18,14 @@ MAX_CHUNK = 15 * RATE
 OVERLAP = RATE // 2
 MIN_MODEL_SAMPLES = RATE // 4
 LOSS_LIMIT = 0.15
+CPU_RETRY_LOSS_LIMIT = 0.35
 FLOOR = 10 ** (-60 / 20)
 PEAK_LIMIT = 10 ** (-1 / 20)
+
+
+def needs_voice_retry(valid, loss, cpu_optimized):
+    limit = CPU_RETRY_LOSS_LIMIT if cpu_optimized else LOSS_LIMIT
+    return not valid or (loss is not None and loss > limit)
 
 
 @dataclass(frozen=True)
@@ -203,8 +209,12 @@ def tame_octave_brightness(source, output):
     return (result, cuts) if cuts else (output, cuts)
 
 
+def usable_audio(source, output):
+    return len(output) == len(source) and bool(np.isfinite(output).all()) and rms(output) >= FLOOR / 10
+
+
 def measure(source, output, reference_f0, pitch):
-    if len(output) != len(source) or not np.isfinite(output).all() or rms(output) < FLOOR / 10:
+    if not usable_audio(source, output):
         return 1.0, None, False
     reference_voiced = reference_f0 > 0
     loss = None
@@ -356,7 +366,7 @@ def convert_adaptive(mono, slice_vocals, pitch, run_inference, settings, *, phra
             output = np.asarray(result[:end - start], dtype=np.float32)
             source = conditioned[start:end]
             loss, excess, valid = measure(source, output, f0_tracks[i][0], pitch)
-            retried = not valid or (loss is not None and loss > LOSS_LIMIT)
+            retried = needs_voice_retry(valid, loss, settings.get("cpu_optimized", False))
             accepted = False
             if retried:
                 retry_guidance = Guidance(2, max(0.0, guidance.speaker - 0.15), 0.0, max(0.75, guidance.rescale))

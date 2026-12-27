@@ -66,6 +66,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "backing_key_shift": 0,
         "song_octave_shift": 0,
         "infer_steps": 38,
+        "cpu_optimized": True,
         "ds_cfg_strength": 0.1,
         "spk_cfg_strength": 0.55,
         "cfg_rescale": 0.7,
@@ -87,6 +88,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "mix": {"lead_gain": 1.0, "backing_gain": 0.7},
     "runtime": {
         "device": "auto",
+        "cpu_low_memory": False,
         "rift_source": "",
         "rift_python": "",
     },
@@ -327,6 +329,8 @@ def validate_settings(
             "[rift].song_octave_shift cannot be combined with nonzero [rift].key_shift or [rift].backing_key_shift.",
         )
     r["infer_steps"] = _integer("rift", "infer_steps", r["infer_steps"], 1, 200)
+    if type(r["cpu_optimized"]) is not bool:
+        raise PipelineError("invalid_settings", "[rift].cpu_optimized must be true or false.")
     r["ds_cfg_strength"] = _finite_number("rift", "ds_cfg_strength", r["ds_cfg_strength"], 0.0, 5.0)
     r["spk_cfg_strength"] = _finite_number("rift", "spk_cfg_strength", r["spk_cfg_strength"], 0.0, 5.0)
     r["cfg_rescale"] = _finite_number("rift", "cfg_rescale", r["cfg_rescale"], 0.0, 1.0)
@@ -373,6 +377,8 @@ def validate_settings(
     runtime = merged["runtime"]
     if runtime["device"] not in {"auto", "cpu", "cuda"}:
         raise PipelineError("invalid_settings", "[runtime].device must be auto, cpu, or cuda.")
+    if type(runtime["cpu_low_memory"]) is not bool:
+        raise PipelineError("invalid_settings", "[runtime].cpu_low_memory must be true or false.")
     runtime["rift_source"] = _validate_source_override(
         _text("runtime", "rift_source", runtime["rift_source"], 1024, empty=True),
         root,

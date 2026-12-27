@@ -13,8 +13,10 @@ import numpy as np
 
 try:
     from .rift_profile import PITCH_HOP, RATE
+    from .rift_song_intervals import SONG_SHIFTS
 except ImportError:  # direct execution by the isolated worker
     from rift_profile import PITCH_HOP, RATE
+    from rift_song_intervals import SONG_SHIFTS
 
 
 MIN_CONFIDENCE = 0.3
@@ -77,7 +79,8 @@ def _valid_track_notes(track) -> tuple[np.ndarray, int]:
         return np.empty(0, dtype=np.float64), 0
     frame_count = min(len(f0), len(confidence))
     f0, confidence = f0[:frame_count], confidence[:frame_count]
-    valid = np.isfinite(f0) & np.isfinite(confidence) & (f0 > 0) & (confidence >= MIN_CONFIDENCE)
+    valid = (np.isfinite(f0) & np.isfinite(confidence) & (f0 >= 40) & (f0 <= 2000)
+             & (confidence >= MIN_CONFIDENCE))
     notes = 69.0 + 12.0 * np.log2(f0[valid] / 440.0) if np.any(valid) else np.empty(0, dtype=np.float64)
     return notes, frame_count
 
@@ -194,6 +197,36 @@ def _tail_score(notes: np.ndarray, low: float, high: float, shift: int) -> float
 def _outside_ratio(notes: np.ndarray, low: float, high: float, shift: int) -> float:
     shifted = notes + shift
     return float(np.mean((shifted < low) | (shifted > high)))
+
+
+def song_register_risk(tracks, pitch_range, pitch_tails=None):
+    """Guard audition wins against moving most phrases further out of range."""
+    bounds = _song_target_bounds(pitch_range, pitch_tails)
+    if bounds is None:
+        return {}
+    phrases = []
+    for track in tracks:
+        notes, count = _valid_track_notes(track)
+        if (len(notes) >= SONG_OCTAVE_MIN_PHRASE_FRAMES
+                and len(notes) >= SONG_OCTAVE_MIN_PHRASE_OCCUPANCY * count):
+            phrases.append(notes)
+    if len(phrases) < SONG_OCTAVE_MIN_RELIABLE_PHRASES:
+        return {}
+    # Require agreement between duration-weighted and phrase-weighted evidence.
+    # Compare model input pitches, including reversible fourths.
+    pooled = np.concatenate(phrases)
+    baseline = _tail_score(pooled, *bounds, 0)
+    costs = np.array([_tail_score(notes, *bounds, 0) for notes in phrases])
+    result = {}
+    for shift in SONG_SHIFTS:
+        if not shift:
+            continue
+        delta = _tail_score(pooled, *bounds, shift) - baseline
+        changes = np.array([_tail_score(notes, *bounds, shift) for notes in phrases]) - costs
+        worse = float(np.mean(changes >= 1.0))
+        result[shift] = {"tail_cost_increase": round(delta, 4), "worse_phrase_share": round(worse, 4),
+                         "reject": bool(delta >= 1.5 and worse >= 2 / 3)}
+    return result
 
 
 def _supports_low_register_octave(notes, low, high, pitch_tails, occupancy):
