@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -34,6 +35,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 MANIFEST_PATH = PLUGIN_DIR / "runtime-manifest.json"
 DEVICE_PROBE = PLUGIN_DIR / "scripts" / "probe_device.py"
 RIFT_CPU_LOCK = PLUGIN_DIR / "runtime_specs" / "rift" / "cpu.lock.txt"
+UVR_CONFIG_DIR = PLUGIN_DIR / "runtime_specs" / "uvr"
 _SAFE_STATUS = {"missing", "preparing", "ready", "partial", "failed", "cancelled"}
 _COMPONENTS = ("audio", "rift", "login", "netease")
 _STALE_LOCK_SECONDS = 60
@@ -1282,7 +1284,55 @@ class RuntimeInstaller:
         command = [sys.executable, str(downloader), "--url", url, "--target", str(target), "--sha256", sha256]
         if size_bytes is not None:
             command.extend(("--size", str(size_bytes)))
-        await self._run(command, env=self._child_env(), timeout=_COMMAND_TIMEOUT)
+        env = self._child_env()
+        # Keep installer isolation for other subprocesses. Only the HTTPS
+        # downloader needs the operator's proxy and bypass list.
+        for key in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        result = await self._run_capture(command, env=env, timeout=_COMMAND_TIMEOUT, allow_failure=True)
+        if result.returncode:
+            reason = result.stdout.strip()
+            details = {
+                "tls": "TLS 连接失败，请检查系统时间、证书和代理设置",
+                "dns": "域名解析失败，请检查 DNS 或 HTTPS_PROXY",
+                "timeout": "连接或读取超时，请检查网络或 HTTPS_PROXY",
+                "connection": "网络连接失败或中断，请检查网络或 HTTPS_PROXY",
+                "mismatch": "文件大小或 SHA-256 校验失败，请检查下载源和代理",
+                "storage": "本地文件读写失败，请检查磁盘空间和写入权限",
+                "invalid": "下载地址或响应格式无效",
+            }
+            if re.fullmatch(r"http_[1-5][0-9]{2}", reason):
+                detail = f"HTTP {reason[-3:]}"
+                reason = "http"
+            elif reason in details:
+                detail = details[reason]
+            else:
+                detail = f"下载进程退出码 {result.returncode}"
+                reason = "failed"
+            raise PipelineError("asset_download_" + reason, f"下载 {target.name}（{parsed.hostname}）失败，{detail}。")
+
+    @staticmethod
+    def _install_uvr_config(target: Path, sha256: str, size: int | None) -> bool:
+        # Only small, byte-for-byte pinned UVR metadata/configs ship with the
+        # installer. Never replace an existing verified file unnecessarily.
+        source = UVR_CONFIG_DIR / target.name
+        if target.suffix not in {".json", ".yaml"} or not source.is_file():
+            return False
+        if target.is_file() and target.stat().st_size == size and _sha256(target) == sha256:
+            return True
+        data = source.read_bytes()
+        if len(data) != size or hashlib.sha256(data).hexdigest() != sha256:
+            return False
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_bytes(data)
+            os.replace(temporary, target)
+        except OSError:
+            raise PipelineError("asset_download_storage", f"无法写入 {target.name}，请检查磁盘空间和写入权限。") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
 
     async def _prepare_audio(self, device: str) -> None:
         resolved = device if device in {"cpu", "cuda"} else "cpu"
@@ -1319,18 +1369,19 @@ class RuntimeInstaller:
                 relative = str(item.get("name", ""))
                 target = _under_runtime(model_dir / relative, model_dir)
                 size_bytes = int(item["size_bytes"]) if item.get("size_bytes") is not None else None
-                self._write_prepare_progress(
-                    "downloading_model",
-                    f"正在下载分离模型 {filename}：{Path(relative).name}。",
-                    download={
-                        "component": "audio",
-                        "model": filename,
-                        "asset": Path(relative).name,
-                        "target": target.relative_to(self.runtime_dir).as_posix(),
-                        "size_bytes": size_bytes,
-                    },
-                )
-                await self._fetch_asset(str(item["url"]), target, str(item["sha256"]), size_bytes)
+                if not self._install_uvr_config(target, str(item["sha256"]).casefold(), size_bytes):
+                    self._write_prepare_progress(
+                        "downloading_model",
+                        f"正在检查或下载分离模型 {filename}：{target.name}。",
+                        download={
+                            "component": "audio",
+                            "model": filename,
+                            "asset": target.name,
+                            "target": target.relative_to(self.runtime_dir).as_posix(),
+                            "size_bytes": size_bytes,
+                        },
+                    )
+                    await self._fetch_asset(str(item["url"]), target, str(item["sha256"]), size_bytes)
                 stat_value = target.stat()
                 digest = _sha256(target)
                 if digest != str(item["sha256"]).casefold():

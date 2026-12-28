@@ -1,0 +1,3 @@
+# runtime-manifest.json pins the original byte lengths and SHA-256 digests.
+*.json -text -whitespace
+*.yaml -text -whitespace

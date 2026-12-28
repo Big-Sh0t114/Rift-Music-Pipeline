@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import os
+import socket
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,6 +17,10 @@ from pathlib import Path
 
 MAX_ASSET_BYTES = 8 * 1024 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
+
+
+class AssetMismatch(ValueError):
+    """The received bytes did not match the manifest."""
 
 
 class _HttpsRedirect(urllib.request.HTTPRedirectHandler):
@@ -89,17 +97,38 @@ def download(url: str, target: Path, expected_sha: str, expected_size: int | Non
             while chunk := response.read(CHUNK_SIZE):
                 written += len(chunk)
                 if written > MAX_ASSET_BYTES or (expected_size is not None and written > expected_size):
-                    raise ValueError("asset exceeded pinned size")
+                    raise AssetMismatch("asset exceeded pinned size")
                 output.write(chunk)
                 digest.update(chunk)
             output.flush()
             os.fsync(output.fileno())
     if expected_size is not None and written != expected_size:
-        raise ValueError("asset size mismatch")
+        raise AssetMismatch("asset size mismatch")
     if digest.hexdigest().casefold() != expected_sha.casefold():
         part.unlink(missing_ok=True)
-        raise ValueError("asset checksum mismatch")
+        raise AssetMismatch("asset checksum mismatch")
     os.replace(part, target)
+
+
+def _failure(exc: Exception) -> tuple[str, bool]:
+    # Only return fixed labels or HTTP status numbers across the subprocess
+    # boundary. Exception strings can include signed URLs and proxy credentials.
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"http_{exc.code}", exc.code in (408, 429) or 500 <= exc.code < 600
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        return "tls", False
+    if isinstance(reason, socket.gaierror):
+        return "dns", True
+    if isinstance(reason, TimeoutError):
+        return "timeout", True
+    if isinstance(exc, (urllib.error.URLError, ConnectionError, http.client.HTTPException)):
+        return "connection", True
+    if isinstance(exc, AssetMismatch):
+        return "mismatch", True
+    if isinstance(exc, OSError):
+        return "storage", False
+    return "invalid", False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -109,13 +138,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--size", type=int)
     args = parser.parse_args(argv)
-    try:
-        download(args.url, Path(args.target), args.sha256, args.size)
-        return 0
-    except (OSError, ValueError, urllib.error.URLError):
-        # Error text may contain local paths or signed CDN URLs; keep the public
-        # installer surface to a stable exit code.
-        return 2
+    for attempt in range(3):
+        try:
+            download(args.url, Path(args.target), args.sha256, args.size)
+            return 0
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            reason, retry = _failure(exc)
+            if not retry or attempt == 2:
+                print(reason)
+                return 2
+        time.sleep(2 ** attempt)
+    return 2
 
 
 if __name__ == "__main__":
