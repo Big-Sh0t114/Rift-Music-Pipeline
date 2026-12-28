@@ -1,5 +1,6 @@
 """Check the actual Windows command lines against the shipped CLI."""
 
+import json
 import shlex
 import unittest
 from pathlib import Path
@@ -23,6 +24,18 @@ def launcher_args(name):
 
 
 class LauncherTests(unittest.TestCase):
+    def test_both_launchers_provision_the_manifest_uv(self):
+        root = Path(__file__).resolve().parents[1]
+        manifest = json.loads((root / "music_runtime/runtime-manifest.json").read_text(encoding="utf8"))
+        requirements = (root / "requirements.txt").read_text(encoding="utf8").splitlines()
+        self.assertIn("uv==" + manifest["python"]["uv_version"], requirements)
+        for name in ("start_service.bat", "qr_login.bat"):
+            command = next(
+                line for line in (root / name).read_text(encoding="utf8").splitlines()
+                if "scripts/manage.py " in line
+            )
+            self.assertIn("--with-requirements requirements.txt", command)
+
     def test_service_batch_dispatches_with_preparation_and_token(self):
         with patch.object(manage, "serve", autospec=True) as start:
             self.assertEqual(manage.main(launcher_args("start_service.bat")), 0)

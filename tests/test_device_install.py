@@ -25,6 +25,19 @@ class DeviceInstallTests(unittest.IsolatedAsyncioTestCase):
         python.touch()
         return python
 
+    async def test_uv_version_with_or_without_build_info(self):
+        python = self.interpreter("test").resolve()
+        version = self.inst.manifest["python"]["version"]
+        pin = self.inst.manifest["python"]["uv_version"]
+        with patch.object(self.inst, "_uv_exe", return_value="uv"), patch.object(self.inst, "_run", new_callable=AsyncMock):
+            for output in (f"uv {pin}", f"uv {pin} (test build)"):
+                self.capture.side_effect = [self.result(output), self.result(str(python)), self.result(f"Python {version}")]
+                self.assertEqual(await self.inst._uv_python(), python)
+            self.capture.side_effect = [self.result(f"uv {pin}0")]
+            with self.assertRaises(PipelineError) as error:
+                await self.inst._uv_python()
+            self.assertEqual(error.exception.code, "uv_version_mismatch")
+
     async def test_driver_visibility_and_forced_modes(self):
         self.assertEqual(await self.inst._resolve_device("cpu"), "cpu")
         self.capture.assert_not_awaited()

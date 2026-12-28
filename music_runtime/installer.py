@@ -711,7 +711,7 @@ class RuntimeInstaller:
     def _uv_exe(self) -> str:
         uv = shutil.which("uv")
         if not uv:
-            raise PipelineError("uv_missing", "Install the pinned uv tool before preparing the music runtime.")
+            raise PipelineError("uv_missing", "Install uv on PATH and run the launcher, or activate the service environment.")
         return uv
 
     async def _uv_python(self) -> Path:
@@ -724,8 +724,13 @@ class RuntimeInstaller:
         env["UV_CACHE_DIR"] = str(self.runtime_dir / "cache" / "uv")
         env["UV_NO_PROGRESS"] = "1"
         result = await self._run_capture([uv, "--version"], env=env, timeout=15)
-        if not result.stdout.strip().startswith(f"uv {python_manifest['uv_version']} "):
-            raise PipelineError("uv_version_mismatch", f"Runtime preparation requires uv {python_manifest['uv_version']}.")
+        # Some distributions omit the parenthesized commit and build date.
+        if result.stdout.split()[:2] != ["uv", python_manifest["uv_version"]]:
+            raise PipelineError(
+                "uv_version_mismatch",
+                f"Runtime preparation requires uv {python_manifest['uv_version']}. "
+                "Use the updated BAT launcher or install requirements.txt in the active service environment.",
+            )
         await self._run(
             [
                 uv,

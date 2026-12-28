@@ -7,7 +7,7 @@ pushd "%~dp0" || (
 )
 where uv >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Install uv 0.9.5 and add it to PATH, then try again.
+    echo [ERROR] Install uv and add it to PATH, then try again.
     popd
     pause
     exit /b 1

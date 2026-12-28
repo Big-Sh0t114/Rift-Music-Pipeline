@@ -6,9 +6,11 @@ Standalone music production service for a CPU or GPU host. It searches and resol
 
 ### Windows one-click startup
 
-Install Git and uv 0.9.5 on PATH. Double-click [start_service.bat](start_service.bat) and supply a local RIFT-SVC checkpoint when prompted. The launcher creates `config.toml` in the runtime data directory, checks the installed components, and prepares missing dependencies, FFmpeg, UVR and RIFT assets. It also prepares Silero and WeSpeaker when adaptive phrase processing is enabled. First-time installation may download several gigabytes. A single speaker is selected automatically. For a multi-speaker checkpoint, enter a name from the list.
+Install Git and uv on PATH. Double-click [start_service.bat](start_service.bat) and supply a local RIFT-SVC checkpoint when prompted. The launcher creates `config.toml` in the runtime data directory, checks the installed components, and prepares missing dependencies, FFmpeg, UVR and RIFT assets. It also prepares Silero and WeSpeaker when adaptive phrase processing is enabled. First-time installation may download several gigabytes. A single speaker is selected automatically. For a multi-speaker checkpoint, enter a name from the list.
 
 To reuse a local RIFT installation, set `[runtime].rift_source` and `[runtime].rift_python` in that configuration file before starting. The launcher checks those paths against the pinned runtime. To preconfigure voices, set `[rift].checkpoint` and `[rift].speaker`, plus optional backing overrides. The launcher checks both voices before it resumes jobs. Run [qr_login.bat](qr_login.bat) on the same host if startup reports a missing or expired Netease login.
+
+Both BAT launchers use the system uv to create an isolated environment from `requirements.txt`. That environment includes uv 0.9.5 for runtime preparation. You can keep a newer uv on PATH.
 
 The batch entry point uses `serve --interactive --prepare`. For manual provisioning, use the commands below. Plain `serve` skips installation.
 
@@ -47,7 +49,7 @@ This default data directory is separate from NachoBot's existing `.runtime\mus_l
 
 ## Prepare and log in
 
-On Windows, double-click [qr_login.bat](qr_login.bat) on the pipeline host to sign in or renew an expired session. With uv 0.9.5 on PATH, the launcher prepares the login dependencies and displays the QR code in the terminal. If the terminal is too small or lacks the required display support, a dedicated window opens instead. Scan the code with the Netease Music app, confirm on your phone, and wait for the success message. Run the launcher with the same Windows account and `MUSIC_RUNTIME_DATA_DIR` as the service so both use the same credentials.
+On Windows, double-click [qr_login.bat](qr_login.bat) on the pipeline host to sign in or renew an expired session. With uv on PATH, the launcher prepares the login dependencies and displays the QR code in the terminal. If the terminal is too small or lacks the required display support, a dedicated window opens instead. Scan the code with the Netease Music app, confirm on your phone, and wait for the success message. Run the launcher with the same Windows account and `MUSIC_RUNTIME_DATA_DIR` as the service so both use the same credentials.
 
 Run these commands on the pipeline host for manual setup. Preparation can download large model and runtime files.
 

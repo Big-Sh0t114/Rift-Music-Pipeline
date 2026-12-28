@@ -1,2 +1,4 @@
 aiohttp==3.13.2
 tomlkit==0.13.3
+# Both launchers use this isolated copy for managed Python and dependency setup.
+uv==0.9.5
