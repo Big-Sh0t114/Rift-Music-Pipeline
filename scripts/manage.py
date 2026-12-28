@@ -21,7 +21,7 @@ from music_runtime.octave_probe_assets import prepare_octave_probe_assets  # noq
 from music_runtime.phrase_assets import prepare_phrase_assets  # noqa: E402
 from music_runtime.runtime import MusicRuntime, _worker_env, discover_speakers  # noqa: E402
 from music_runtime.settings import PipelineError, load_settings  # noqa: E402
-from music_runtime.service import serve  # noqa: E402
+from music_runtime.service import ServiceAlreadyRunning, serve  # noqa: E402
 
 
 def _print(value: Any) -> None:
@@ -39,7 +39,8 @@ def _parser() -> argparse.ArgumentParser:
         choices=("all", "control", "audio", "rift", "login", "netease"),
         help="May be repeated; defaults to all components.",
     )
-    commands.add_parser("login", help="Create a QR PNG on this host and complete Netease login.")
+    login = commands.add_parser("login", help="Create a QR PNG on this host and complete Netease login.")
+    login.add_argument("--interactive", action="store_true", help="Show scan and confirmation prompts in the console.")
     commands.add_parser("speakers", help="Read speaker names from the configured RIFT checkpoint.")
     commands.add_parser("prepare-phrases", help="Prepare isolated Silero and WeSpeaker assets for RIFT phrase clustering.")
     commands.add_parser("prepare-octave-probe", help="Prepare optional pinned Essentia models for shadow octave QA.")
@@ -49,29 +50,60 @@ def _parser() -> argparse.ArgumentParser:
     profile.add_argument("--speaker", help="Speaker name from the checkpoint. Defaults to [rift].speaker.")
     profile.add_argument("--max-files", type=int, default=1000, help="Maximum number of evenly sampled training files.")
     run = commands.add_parser("serve", help="Run the authenticated versioned HTTP API.")
+    run.add_argument("--interactive", action="store_true", help="Generate and display a reusable API token if unset.")
+    run.add_argument("--prepare", action="store_true", help="Check the voice and prepare missing components before serving.")
     run.add_argument("--host", help="Overrides MUSIC_RUNTIME_HOST; default is 127.0.0.1.")
     run.add_argument("--port", type=int, help="Overrides MUSIC_RUNTIME_PORT; default is 8765.")
     return parser
 
 
-async def _login() -> int:
+def _open_qr(png: bytes, path: Path, message: str, interactive: bool):
+    try:
+        from scripts.qr_display import QRDisplay, tk
+    except ImportError:
+        pass
+    else:
+        try:
+            return QRDisplay(png, message, interactive=interactive)
+        except (tk.TclError, OSError, RuntimeError):
+            pass
+    if interactive:
+        print(f"请手动打开二维码图片 {path}", flush=True)
+    if os.name == "nt":
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except OSError:
+            pass
+    return None
+
+
+async def _login(*, interactive: bool = False) -> int:
     from music_runtime.providers.login import NeteaseLoginManager
 
     settings = load_settings()
+    if interactive:
+        print("正在检查网易云登录环境，首次运行可能需要下载依赖。", flush=True)
     installer = RuntimeInstaller(settings)
     try:
         report = await installer.prepare(components=("control",))
         states = report.get("components", {})
         if not all(isinstance(states.get(name), dict) and states[name].get("ready") for name in ("login", "netease")):
-            _print({"ready": False, "status": "runtime_not_ready"})
+            if interactive:
+                print("网易云登录组件尚未就绪，请检查网络和安装环境后重试。")
+            else:
+                _print({"ready": False, "status": "runtime_not_ready"})
             return 1
     finally:
         await installer.close()
 
     manager = NeteaseLoginManager(settings)
     await manager.startup()
+    display = None
     shown = False
+    last_status = None
     try:
+        if interactive:
+            print("正在启动网易云服务并申请二维码…", flush=True)
         started = await manager.start()
         job_id = str(started.get("job_id") or "")
         if not job_id:
@@ -80,24 +112,42 @@ async def _login() -> int:
         while True:
             current = await manager.status(job_id)
             if current is None:
+                if interactive:
+                    print("登录任务已结束，请重新运行登录脚本。")
                 return 1
+            if current.get("terminal") and display:
+                display.close()
+                display = None
+            if current["status"] != last_status:
+                last_status = current["status"]
+                if display and not display.closed:
+                    display.set_message(current["message"])
+                if interactive and last_status != "starting" and not (display and display.terminal):
+                    print(current["message"], flush=True)
             if current.get("qr_ready") and not shown:
                 qr_path = settings["runtime_dir"] / "login" / job_id / "qr.png"
-                _print({"ready": True, "status": current.get("status"), "qr_png": str(qr_path)})
-                if os.name == "nt" and qr_path.is_file():
-                    try:
-                        os.startfile(str(qr_path))  # type: ignore[attr-defined]
-                    except OSError:
-                        pass
+                if not interactive:
+                    _print({"ready": True, "status": current.get("status"), "qr_png": str(qr_path)})
+                if os.name == "nt" or interactive:
+                    png = await manager.read_qr(job_id)
+                    if png is None:
+                        continue
+                    display = _open_qr(png, qr_path, current["message"], interactive)
                 shown = True
             if current.get("terminal"):
                 success = current.get("status") == "success"
-                _print({"ready": success, "status": current.get("status"), "message": current.get("message")})
+                if not interactive:
+                    _print({"ready": success, "status": current.get("status"), "message": current.get("message")})
                 return 0 if success else 1
-            await asyncio.sleep(0.4)
+            if display:
+                await display.wait_for_poll()
+            else:
+                await asyncio.sleep(0.4)
     except KeyboardInterrupt:
         return 130
     finally:
+        if display:
+            display.close()
         await manager.shutdown()
 
 
@@ -129,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
                 isinstance(states.get(name), dict) and states[name].get("ready") for name in selected
             ) else 1
         if args.command == "login":
-            return asyncio.run(_login())
+            return asyncio.run(_login(interactive=args.interactive))
         if args.command == "speakers":
             settings = load_settings()
             speakers = asyncio.run(discover_speakers(settings))
@@ -168,10 +218,18 @@ def main(argv: list[str] | None = None) -> int:
                 "--device", settings["runtime"]["device"], "--max-files", str(args.max_files),
             ], cwd=source, env=_worker_env(), check=False).returncode
         if args.command == "serve":
-            serve(args.host, args.port)
+            serve(args.host, args.port, interactive=args.interactive, prepare=args.prepare)
             return 0
     except PipelineError as exc:
         _print({"ready": False, "error_code": exc.code, "error": exc.message})
+        return 1
+    except ServiceAlreadyRunning:
+        _print({"ready": False, "error_code": "already_running", "error": "该数据目录已有管线服务运行，请勿重复启动。"})
+        return 1
+    except OSError as exc:
+        if args.command != "serve":
+            raise
+        _print({"ready": False, "error_code": "startup_failed", "error": str(exc)[:300]})
         return 1
     except (RuntimeError, ValueError) as exc:
         _print({"ready": False, "error_code": "configuration_error", "error": str(exc)[:300]})

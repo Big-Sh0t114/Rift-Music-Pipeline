@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -23,6 +24,7 @@ ProcessFactory = Callable[..., Awaitable[Any]]
 _SAFE_MESSAGES = {
     "starting": "正在申请网易云音乐二维码…",
     "waiting": "请用网易云音乐 App 扫描二维码。",
+    "retrying": "登录状态查询暂时失败，正在用当前二维码重试。",
     "scanned": "已扫码，请在网易云音乐 App 确认登录。",
     "success": "网易云音乐登录成功，凭据已安全保存。",
     "expired": "二维码已过期，请重新生成。",
@@ -48,6 +50,7 @@ class _LoginJob:
     process: Any = None
     status: str = "starting"
     error_code: str | None = None
+    detail: str | None = None
     monitor: asyncio.Task[Any] | None = field(default=None, repr=False)
     active_marker: Path | None = field(default=None, repr=False)
 
@@ -197,7 +200,7 @@ class NeteaseLoginManager:
             if job is None or not secrets.compare_digest(str(job_id), job.job_id):
                 return None
             self._refresh_status(job)
-            if job.status not in {"waiting", "scanned"}:
+            if job.status not in {"waiting", "scanned", "retrying"}:
                 return None
             try:
                 payload = job.qr_path.read_bytes()
@@ -300,10 +303,15 @@ class NeteaseLoginManager:
                 job.status = "error"
             return
         state = payload.get("status") if isinstance(payload, dict) else None
-        if state in {"starting", "waiting", "scanned", *_TERMINAL}:
+        if isinstance(state, str) and state in _SAFE_MESSAGES:
             job.status = state
             error_code = payload.get("error_code") if isinstance(payload, dict) and state == "error" else None
             job.error_code = error_code if isinstance(error_code, str) and error_code in _SAFE_ERROR_MESSAGES else None
+            detail = payload.get("detail")
+            job.detail = None
+            if state in {"error", "retrying"} and isinstance(detail, str):
+                if re.fullmatch(r"HTTP [1-5][0-9]{2}|API -?[0-9]{1,6}|network_error|invalid_response", detail):
+                    job.detail = detail
             if job.status in _TERMINAL:
                 self._cleanup_qr(job)
 
@@ -328,6 +336,8 @@ class NeteaseLoginManager:
         job = self._current
         if job is None:
             return
+        self._refresh_status(job)
+        was_active = job.status not in _TERMINAL
         process = job.process
         if process is not None and getattr(process, "returncode", None) is None:
             await self._terminate_process(process)
@@ -342,8 +352,10 @@ class NeteaseLoginManager:
                 pass
             except Exception:
                 self._lifecycle_failed = True
-        job.status = final_status
-        self._write_safe_status(job, final_status)
+        if was_active:
+            job.status = final_status
+            job.detail = None
+            self._write_safe_status(job, final_status)
         self._cleanup_qr(job)
         if process is not None and getattr(process, "returncode", None) is None:
             # Do not start a replacement generation until the old child is proven gone.
@@ -392,8 +404,13 @@ class NeteaseLoginManager:
 
     def _snapshot(self, job: _LoginJob) -> dict[str, Any]:
         self._refresh_status(job)
-        qr_ready = job.status in {"waiting", "scanned"} and self._complete_png_path(job.qr_path)
+        qr_ready = job.status in {"waiting", "scanned", "retrying"} and self._complete_png_path(job.qr_path)
         terminal = job.status in _TERMINAL
+        message = _SAFE_MESSAGES.get(job.status, _SAFE_MESSAGES["error"])
+        if job.status == "error":
+            message = _SAFE_ERROR_MESSAGES.get(job.error_code, message)
+        if job.detail:
+            message += f"（{job.detail}）"
         return {
             "job_id": job.job_id,
             "status": job.status,
@@ -401,11 +418,7 @@ class NeteaseLoginManager:
             "terminal": terminal,
             "retryable": terminal and job.status != "success",
             "lifecycle_failed": self._lifecycle_failed,
-            "message": (
-                _SAFE_ERROR_MESSAGES.get(job.error_code, _SAFE_MESSAGES["error"])
-                if job.status == "error"
-                else _SAFE_MESSAGES.get(job.status, _SAFE_MESSAGES["error"])
-            ),
+            "message": message,
         }
 
     @staticmethod

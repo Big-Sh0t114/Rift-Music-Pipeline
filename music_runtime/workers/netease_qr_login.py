@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -15,6 +16,8 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 
 MAX_BODY = 512 * 1024
+MAX_POLL_RETRIES = 3
+QR_BOX_SIZE = 8
 PROFILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 UA = "NachoBot-Music-Library/1.0"
@@ -36,8 +39,9 @@ _ERROR_MESSAGES = {
 class LoginFailure(RuntimeError):
     """A failure with a safe, fixed status code for the UI."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, detail: str | None = None):
         self.code = code if code in _ERROR_MESSAGES else "internal_error"
+        self.detail = detail
         super().__init__(self.code)
 
 
@@ -84,11 +88,15 @@ def _atomic_write(path: Path, payload: bytes) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def _publish(status_path: Path, state: str, message: str, *, error_code: str | None = None) -> None:
-    allowed = {"starting", "waiting", "scanned", "success", "expired", "error"}
+def _publish(
+    status_path: Path, state: str, message: str, *, error_code: str | None = None, detail: str | None = None,
+) -> None:
+    allowed = {"starting", "waiting", "scanned", "retrying", "success", "expired", "error"}
     if state not in allowed:
         state, message = "error", "Netease login failed."
     payload_data = {"status": state, "message": message[:160], "updated_at": time.time()}
+    if detail:
+        payload_data["detail"] = detail
     if state == "error":
         error_code = error_code if isinstance(error_code, str) and error_code in _ERROR_MESSAGES else "internal_error"
         payload_data["error_code"] = error_code
@@ -108,17 +116,20 @@ def _request(base_url: str, endpoint: str, params: dict | None = None, *, cookie
         with opener.open(request, timeout=10) as response:
             body = response.read(MAX_BODY + 1)
     except HTTPError as exc:
-        raise LoginFailure(_request_error_code(endpoint, transient=exc.code >= 500 or exc.code == 429)) from None
-    except (URLError, TimeoutError, OSError):
-        raise LoginFailure(_request_error_code(endpoint, transient=True)) from None
+        exc.close()
+        # The pinned QR endpoint also maps an upstream exception to HTTP 404.
+        transient = exc.code >= 500 or exc.code in {408, 429} or (endpoint == "login/qr/check" and exc.code == 404)
+        raise LoginFailure(_request_error_code(endpoint, transient=transient), detail=f"HTTP {exc.code}") from None
+    except (URLError, TimeoutError, OSError, http.client.HTTPException):
+        raise LoginFailure(_request_error_code(endpoint, transient=True), detail="network_error") from None
     if len(body) > MAX_BODY:
         raise LoginFailure(_request_error_code(endpoint, transient=False))
     try:
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        raise LoginFailure(_request_error_code(endpoint, transient=False)) from None
+        raise LoginFailure(_request_error_code(endpoint, transient=True), detail="invalid_response") from None
     if not isinstance(payload, dict):
-        raise LoginFailure(_request_error_code(endpoint, transient=False))
+        raise LoginFailure(_request_error_code(endpoint, transient=True), detail="invalid_response")
     return payload
 
 
@@ -137,10 +148,26 @@ def _response_data(payload: dict) -> dict:
     return data
 
 
+def _poll_login(base_url: str, key: str) -> tuple[int, dict]:
+    payload = _request(base_url, "login/qr/check", {"key": key, "timestamp": int(time.time() * 1000)})
+    code = payload.get("code")
+    data = payload.get("data")
+    if code in (None, 200, "200") and isinstance(data, dict):
+        code = data.get("code")
+    if isinstance(code, str) and re.fullmatch(r"-?[0-9]{1,6}", code):
+        code = int(code)
+    if type(code) is not int or not -999999 <= code <= 999999 or code == 200:
+        raise LoginFailure("qr_check_unavailable", detail="invalid_response")
+    if code not in (800, 801, 802, 803):
+        transient = code in (408, 429) or 500 <= code < 600
+        raise LoginFailure(_request_error_code("login/qr/check", transient=transient), detail=f"API {code}")
+    return code, payload
+
+
 def _make_qr(qr_url: str, target: Path) -> None:
     import qrcode
 
-    qr = qrcode.QRCode(border=1, box_size=8)
+    qr = qrcode.QRCode(border=4, box_size=QR_BOX_SIZE)
     qr.add_data(qr_url)
     qr.make(fit=True)
     image = qr.make_image(fill_color="black", back_color="white")
@@ -192,10 +219,19 @@ def run(base_url: str, profile: str, job_dir: Path, max_wait_seconds: int = 180)
     _publish(status_path, "waiting", "请用网易云音乐 App 扫描二维码。")
     start = time.monotonic()
     last_state = "waiting"
+    retries = 0
     while time.monotonic() - start < max_wait_seconds:
         time.sleep(2)
-        payload = _request(base_url, "login/qr/check", {"key": key, "timestamp": int(time.time() * 1000)})
-        code = payload.get("code")
+        try:
+            code, payload = _poll_login(base_url, key)
+        except LoginFailure as exc:
+            if exc.code != "qr_check_unavailable" or retries >= MAX_POLL_RETRIES:
+                raise
+            retries += 1
+            last_state = "retrying"
+            _publish(status_path, "retrying", "登录状态查询暂时失败，正在重试。", detail=exc.detail)
+            continue
+        retries = 0
         if code == 800:
             _publish(status_path, "expired", "二维码已过期，请重新生成。")
             return 2
@@ -222,7 +258,6 @@ def run(base_url: str, profile: str, job_dir: Path, max_wait_seconds: int = 180)
             _atomic_credentials(credential_path, profile, cookie)
             _publish(status_path, "success", "网易云音乐登录成功，凭据已安全保存。")
             return 0
-        raise LoginFailure("qr_check_failed")
     _publish(status_path, "expired", "二维码登录超时，请重新生成。")
     return 2
 
@@ -238,7 +273,7 @@ def main() -> int:
     except LoginFailure as error:
         try:
             root = Path(args.job_dir).resolve(strict=True)
-            _publish(root / "status.json", "error", _ERROR_MESSAGES[error.code], error_code=error.code)
+            _publish(root / "status.json", "error", _ERROR_MESSAGES[error.code], error_code=error.code, detail=error.detail)
         except Exception:
             pass
         return 1

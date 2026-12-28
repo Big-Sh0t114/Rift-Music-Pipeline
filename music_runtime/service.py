@@ -8,7 +8,10 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
+import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -454,9 +457,51 @@ def create_app(service: MusicService, token: str) -> web.Application:
     return app
 
 
-def serve(host: str | None = None, port: int | None = None) -> None:
+def _launcher_token(data_dir: Path) -> str:
+    """Called while MusicService holds the data directory lock."""
+    path = data_dir / "credentials" / "api_token"
+    try:
+        if path.exists():
+            token = path.read_text(encoding="ascii").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{64}", token):
+                raise RuntimeError("Invalid credentials/api_token. Restore it or remove it to generate a new token.")
+            return token
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_urlsafe(48)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write(token.encode("ascii"))
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return token
+    except (OSError, UnicodeError):
+        raise RuntimeError("Cannot read or save credentials/api_token in the music runtime data directory.") from None
+
+
+async def _report_readiness(app: web.Application) -> None:
+    status = await app[MUSIC_SERVICE_KEY].health()
+    if status["ready"]:
+        print("网易云账号、UVR 分离和 RIFT 变声均已就绪。")
+    else:
+        reason = status.get("reason", "runtime_not_ready")
+        print(f"服务暂时无法接收新任务（{reason}）。")
+        if reason in {"login_required", "login_expired"}:
+            print("请运行 qr_login.bat 完成网易云扫码登录，服务会自动重新检测。")
+
+
+def serve(
+    host: str | None = None, port: int | None = None, *, interactive: bool = False, prepare: bool = False,
+) -> None:
     token = os.environ.get("NACHOBOT_MUSIC_API_TOKEN", "")
-    if len(token.encode("utf-8")) < 32:
+    use_launcher_token = interactive and not token
+    if not use_launcher_token and len(token.encode("utf-8")) < 32:
         raise RuntimeError("Set NACHOBOT_MUSIC_API_TOKEN to a random value of at least 32 bytes")
     listen_host = host or os.environ.get("MUSIC_RUNTIME_HOST", "127.0.0.1")
     if listen_host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
@@ -466,7 +511,24 @@ def serve(host: str | None = None, port: int | None = None) -> None:
         raise RuntimeError("MUSIC_RUNTIME_PORT must be between 1 and 65535")
     service = MusicService()
     try:
-        web.run_app(create_app(service, token), host=listen_host, port=listen_port, access_log=None)
+        if prepare and service.pipeline.enabled:
+            from .startup import prepare_for_launch
+
+            # Hold the service lock through preparation, before resuming any queued jobs.
+            asyncio.run(prepare_for_launch(service.settings, interactive=interactive))
+        if use_launcher_token:
+            token = _launcher_token(service.data_dir)
+
+        def announce(message: str) -> None:
+            print(message)
+            if use_launcher_token and sys.stdout.isatty():
+                print("\n请复制下一行令牌，填入 NachoBot/plugins/mus_library/config.toml 的 [pipeline] api_token（重启后复用）")
+                print(token, flush=True)
+
+        app = create_app(service, token)
+        if prepare:
+            app.on_startup.append(_report_readiness)
+        web.run_app(app, host=listen_host, port=listen_port, access_log=None, print=announce)
     finally:
         if not service._closed:
             asyncio.run(service.close())

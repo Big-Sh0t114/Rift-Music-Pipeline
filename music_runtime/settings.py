@@ -151,7 +151,7 @@ def netease_source_fingerprint(settings: Mapping[str, Any]) -> str:
     return f"netease:{netease.get('profile', 'operator')}:{endpoint}"
 
 
-def _settings_path(plugin_dir: Path | None) -> Path:
+def settings_path(plugin_dir: Path | None = None) -> Path:
     return _default_plugin_dir(plugin_dir) / "config.toml"
 
 
@@ -401,7 +401,7 @@ def validate_settings(
 
 def load_settings(plugin_dir: Path | None = None) -> dict[str, Any]:
     """Load config.toml, merge defaults, validate, and inject plugin paths."""
-    path = _settings_path(plugin_dir)
+    path = settings_path(plugin_dir)
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except (OSError, tomllib.TOMLDecodeError):
@@ -528,5 +528,5 @@ def save_settings(values: Mapping[str, Any], plugin_dir: Path | None = None) -> 
 
 __all__ = [
     "DATA_DIR", "DEFAULTS", "PipelineError", "SelectionRequired", "default_data_dir", "load_settings", "public_settings",
-    "save_settings", "validate_settings",
+    "save_settings", "settings_path", "validate_settings",
 ]

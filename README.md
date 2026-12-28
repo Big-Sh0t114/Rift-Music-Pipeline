@@ -4,6 +4,14 @@ Standalone music production service for a CPU or GPU host. It searches and resol
 
 ## Host setup
 
+### Windows one-click startup
+
+Install Git and uv 0.9.5 on PATH. Double-click [start_service.bat](start_service.bat) and supply a local RIFT-SVC checkpoint when prompted. The launcher creates `config.toml` in the runtime data directory, checks the installed components, and prepares missing dependencies, FFmpeg, UVR and RIFT assets. It also prepares Silero and WeSpeaker when adaptive phrase processing is enabled. First-time installation may download several gigabytes. A single speaker is selected automatically. For a multi-speaker checkpoint, enter a name from the list.
+
+To reuse a local RIFT installation, set `[runtime].rift_source` and `[runtime].rift_python` in that configuration file before starting. The launcher checks those paths against the pinned runtime. To preconfigure voices, set `[rift].checkpoint` and `[rift].speaker`, plus optional backing overrides. The launcher checks both voices before it resumes jobs. Run [qr_login.bat](qr_login.bat) on the same host if startup reports a missing or expired Netease login.
+
+The batch entry point uses `serve --interactive --prepare`. For manual provisioning, use the commands below. Plain `serve` skips installation.
+
 ### Automatic device selection
 
 On memory-constrained CPU hosts, set `cpu_low_memory = true` under `[runtime]` and restart the service. This opt-in setting applies when the selected device is CPU, including through `auto`.
@@ -17,9 +25,9 @@ The CPU preset is enabled by default. When RIFT loads on CPU, including through 
 
 On CPU, `[pipeline].stage_timeout_seconds` is a minimum for inference. Each separation or cleaning stage gets at least 300 seconds plus 20 times the decoded song duration. The combined lead and backing conversion stage gets at least 300 seconds plus 60 times that duration. With `cpu_low_memory` enabled, these multipliers increase to 40 and 120 respectively to allow for the extra processing and disk reads. Download, decoding, mixing and CUDA time limits stay unchanged.
 
-With `[runtime].device = "auto"`, each preparation checks visible CUDA devices through the driver, then runs a small Torch calculation in each inference environment. UVR and RIFT use the same selected device. No visible CUDA device or a failed CUDA calculation selects CPU. Memory exhaustion, download failures and checksum errors stop preparation with an error. The service does not switch devices in the middle of a song.
+With `[runtime].device = "auto"`, each prepared start checks visible CUDA devices through the driver, then runs a small Torch calculation in each inference environment. UVR and RIFT use the same selected device. No visible CUDA device or a failed CUDA calculation selects CPU. Memory exhaustion, download failures and checksum errors stop preparation with an error. The service does not switch devices in the middle of a song.
 
-The installer reuses verified environments and stages replacements when the device, dependency lock or installed packages change. UVR has separate CPU and CUDA locks. RIFT uses its frozen upstream project with cu128 wheels on CUDA. On CPU it skips those two wheels and installs hash-pinned CPU builds of Torch and torchaudio. A configured external RIFT Python is read-only. If it is incompatible, preparation builds a managed interpreter. Clear `rift_python` before running the service to use that interpreter.
+The installer reuses verified environments and stages replacements when the device, dependency lock or installed packages change. UVR has separate CPU and CUDA locks. RIFT uses its frozen upstream project with cu128 wheels on CUDA. On CPU it skips those two wheels and installs hash-pinned CPU builds of Torch and torchaudio. A configured external RIFT Python is read-only. If it is incompatible, the prepared launcher uses a managed interpreter for that session and leaves the configured path intact.
 
 Set `device = "cpu"` to force CPU or `device = "cuda"` to require a usable NVIDIA device. For long CPU jobs, consider increasing `[pipeline].stage_timeout_seconds`. The `prepare --device` option overrides the configuration for that invocation only. Use `check` to probe the configured device without installing anything.
 
@@ -38,6 +46,8 @@ The code defaults to `%LOCALAPPDATA%\NachoBot\MusicRuntime` on Windows (or `$XDG
 This default data directory is separate from NachoBot's existing `.runtime\mus_library`; the service does not import or migrate that database, credentials, cache, models, or artifacts. Do not point `MUSIC_RUNTIME_DATA_DIR` at that active directory.
 
 ## Prepare and log in
+
+On Windows, double-click [qr_login.bat](qr_login.bat) on the pipeline host to sign in or renew an expired session. With uv 0.9.5 on PATH, the launcher prepares the login dependencies and displays the QR code in the terminal. If the terminal is too small or lacks the required display support, a dedicated window opens instead. Scan the code with the Netease Music app, confirm on your phone, and wait for the success message. Run the launcher with the same Windows account and `MUSIC_RUNTIME_DATA_DIR` as the service so both use the same credentials.
 
 Run these commands on the pipeline host for manual setup. Preparation can download large model and runtime files.
 
@@ -58,7 +68,9 @@ Set `[separation].backing_refinement_model = "UVR_MDXNET_KARA_2.onnx"` and run `
 
 ## Start the API
 
-Set a long random bearer token in the service environment. The token is read only from `NACHOBOT_MUSIC_API_TOKEN`; it is not stored in TOML or returned by any endpoint.
+On Windows, double-click [start_service.bat](start_service.bat) to run the API with uv. On first launch, it generates a random token and displays it on its own line in the terminal. Copy that line into `[pipeline].api_token` in `NachoBot/plugins/mus_library/config.toml`, alongside `api_base_url` and `enabled`. The launcher saves the token in `credentials/api_token` under the runtime data directory and displays it again on subsequent starts. Redirected output omits the token. Keep the console open while serving and press Ctrl+C to stop.
+
+An explicit `NACHOBOT_MUSIC_API_TOKEN` takes precedence and stays hidden. The launcher uses the same data directory as `qr_login.bat` and honors `MUSIC_RUNTIME_HOST` and `MUSIC_RUNTIME_PORT`. For noninteractive startup, set the shared token in the service environment before running `serve`.
 
 ```powershell
 $env:NACHOBOT_MUSIC_API_TOKEN = python -c "import secrets; print(secrets.token_urlsafe(48))"
