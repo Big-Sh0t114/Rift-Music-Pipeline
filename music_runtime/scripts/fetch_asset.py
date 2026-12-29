@@ -14,6 +14,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+if __package__:
+    from .proxy_env import DownloadProxyHandler
+else:
+    from proxy_env import DownloadProxyHandler
+
 
 MAX_ASSET_BYTES = 8 * 1024 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
@@ -66,7 +71,7 @@ def download(url: str, target: Path, expected_sha: str, expected_size: int | Non
     request = urllib.request.Request(url, headers={"User-Agent": "NachoBot-mus-library-runtime", "Accept-Encoding": "identity"})
     if offset:
         request.add_header("Range", f"bytes={offset}-")
-    opener = urllib.request.build_opener(_HttpsRedirect())
+    opener = urllib.request.build_opener(DownloadProxyHandler(), _HttpsRedirect())
     try:
         response = opener.open(request, timeout=45)
     except urllib.error.HTTPError as exc:

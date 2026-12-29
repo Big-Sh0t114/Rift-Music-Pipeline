@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 pushd "%~dp0" || (
     echo [ERROR] Cannot access the Rift Music Pipeline directory.
     pause
@@ -12,6 +12,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+call scripts\proxy_env.bat
 echo Starting NetEase Music QR login...
 if not defined UV_CACHE_DIR (
     if defined MUSIC_RUNTIME_DATA_DIR (

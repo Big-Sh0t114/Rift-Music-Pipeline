@@ -6,7 +6,7 @@ import hashlib
 import os
 import tempfile
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import build_opener
 
 
 OCTAVE_PROBE_SCHEMA_VERSION = 1
@@ -66,6 +66,8 @@ def octave_probe_assets_ready(folder: Path, *, verify: bool = False) -> bool:
 
 def prepare_octave_probe_assets(folder: Path) -> Path:
     """Download the optional pinned ONNX bundle through a staged directory."""
+    from .scripts.proxy_env import DownloadProxyHandler
+
     folder = Path(folder)
     state = octave_probe_assets_state(folder, verify=True)
     if state["state"] == "prepared":
@@ -78,11 +80,12 @@ def prepare_octave_probe_assets(folder: Path) -> Path:
     with tempfile.TemporaryDirectory(prefix=".octave-probe-prep-", dir=folder.parent) as temporary:
         stage = Path(temporary) / "models"
         stage.mkdir()
+        opener = build_opener(DownloadProxyHandler())
         for name, (url, size, expected_digest) in MODELS.items():
             target = stage / name
             digest = hashlib.sha256()
             remaining = size
-            with urlopen(url, timeout=40) as source, target.open("xb") as output:
+            with opener.open(url, timeout=40) as source, target.open("xb") as output:
                 while chunk := source.read(min(1024 * 1024, remaining + 1)):
                     if len(chunk) > remaining:
                         raise RuntimeError("An octave probe model exceeded its pinned byte limit.")

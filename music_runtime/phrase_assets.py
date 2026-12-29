@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import build_opener
+
+from .scripts.proxy_env import DownloadProxyHandler, download_environment
 
 
 MODELS = {
@@ -51,8 +53,9 @@ def prepare_phrase_assets(folder, python):
     with tempfile.TemporaryDirectory(prefix=".phrase-prep-", dir=folder.parent) as temp:
         stage = Path(temp) / "install"
         stage.mkdir()
+        opener = build_opener(DownloadProxyHandler())
         for name, (url, size, _) in MODELS.items():
-            with urlopen(url, timeout=40) as source, (stage / name).open("xb") as target:
+            with opener.open(url, timeout=40) as source, (stage / name).open("xb") as target:
                 remaining = size
                 while chunk := source.read(min(1024 * 1024, remaining + 1)):
                     if len(chunk) > remaining:
@@ -61,7 +64,8 @@ def prepare_phrase_assets(folder, python):
                     remaining -= len(chunk)
         command = [uv, "pip", "install", "--python", str(python), "--target", str(stage / "packages"),
                    "--no-deps", "--require-hashes", "-r", str(lock)]
-        if subprocess.run(command, check=False, timeout=240).returncode or not phrase_assets_ready(stage, verify=True):
+        result = subprocess.run(command, env=download_environment(), check=False, timeout=240)
+        if result.returncode or not phrase_assets_ready(stage, verify=True):
             raise RuntimeError("The phrase model installation failed validation.")
         try:
             os.rename(stage, folder)

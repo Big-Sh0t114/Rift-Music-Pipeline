@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import Any, Callable, Mapping, Sequence
 
+from .scripts.proxy_env import download_environment
 from .settings import DEFAULTS, PipelineError, load_settings
 from .workers.vocal_split import BACKING_REFINEMENT_MODEL, BACKING_REFINEMENT_SHA256
 
@@ -45,11 +46,6 @@ _SERVICE_START_TIMEOUT = 20.0
 _SERVICE_PORT = 13306
 _SERVICE_HOST = "127.0.0.1"
 _SERVICE_IDENTITY_PATH = "/"
-_NO_PROXY_KEYS = {
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
-    "NODE_OPTIONS", "NODE_PATH",
-}
 _HASH_CACHE: dict[tuple[str, int, int], str] = {}
 
 
@@ -900,17 +896,13 @@ class RuntimeInstaller:
         if active:
             raise PipelineError("runtime_in_use", "Stop active music jobs before replacing their runtime.")
 
-    def _child_env(self, *, no_proxy: bool = False) -> dict[str, str]:
-        env = dict(os.environ)
-        for key in _NO_PROXY_KEYS:
-            env.pop(key, None)
+    def _child_env(self) -> dict[str, str]:
+        env = download_environment()
         env["PYTHONUTF8"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
         env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
         env["UV_NO_PROGRESS"] = "1"
         env["UV_CACHE_DIR"] = str(self.runtime_dir / "cache" / "uv")
-        if no_proxy:
-            env["NO_PROXY"] = "*"
         return env
 
     async def _run(
@@ -1284,13 +1276,7 @@ class RuntimeInstaller:
         command = [sys.executable, str(downloader), "--url", url, "--target", str(target), "--sha256", sha256]
         if size_bytes is not None:
             command.extend(("--size", str(size_bytes)))
-        env = self._child_env()
-        # Keep installer isolation for other subprocesses. Only the HTTPS
-        # downloader needs the operator's proxy and bypass list.
-        for key in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"):
-            if key in os.environ:
-                env[key] = os.environ[key]
-        result = await self._run_capture(command, env=env, timeout=_COMMAND_TIMEOUT, allow_failure=True)
+        result = await self._run_capture(command, env=self._child_env(), timeout=_COMMAND_TIMEOUT, allow_failure=True)
         if result.returncode:
             reason = result.stdout.strip()
             details = {
@@ -1483,7 +1469,6 @@ class RuntimeInstaller:
         stage.parent.mkdir(parents=True, exist_ok=True)
         env = self._child_env()
         env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
         await self._run(
             ["git", "clone", "--no-checkout", "--filter=blob:none", repository, str(stage)],
             env=env,
@@ -1607,6 +1592,21 @@ class _NeteaseCoordinator:
         self.process_owner = False
 
 
+# The pinned API disables proxy discovery even for its default HTTP agents.
+# Let Axios apply the environment per URL, including after a redirect. Leave
+# explicitly configured third-party agents untouched.
+_NETEASE_PROXY_SETUP = """
+const http = require('http'), https = require('https');
+require('axios').default.interceptors.request.use(config => {
+    if (config.proxy === false && config.httpAgent?.constructor === http.Agent
+            && config.httpsAgent?.constructor === https.Agent) {
+        delete config.proxy;
+    }
+    return config;
+});
+"""
+
+
 class NeteaseService:
     """A lazy lease on the managed loopback API; only its own child is stopped."""
 
@@ -1647,7 +1647,7 @@ class NeteaseService:
             service_dir.mkdir(parents=True, exist_ok=True)
             private_tmp = service_dir / "tmp"
             private_tmp.mkdir(parents=True, exist_ok=True)
-            env = _service_environment()
+            env = download_environment()
             env["PORT"] = str(_SERVICE_PORT)
             env["HOST"] = _SERVICE_HOST
             env["TEMP"] = str(private_tmp)
@@ -1660,6 +1660,7 @@ class NeteaseService:
                 "const token=path.resolve(os.tmpdir(),'anonymous_token');"
                 "if(!fs.existsSync(token))fs.writeFileSync(token,'','utf8');"
                 "(async()=>{"
+                f"{_NETEASE_PROXY_SETUP}"
                 "await require('NeteaseCloudMusicApi/generateConfig')();"
                 "require('NeteaseCloudMusicApi/server').serveNcmApi("
                 f"{{port:{_SERVICE_PORT},host:'{_SERVICE_HOST}',checkVersion:false}});"
@@ -1718,10 +1719,15 @@ class NeteaseService:
 
     async def _identity_probe(self) -> bool:
         url = self.base_url + _SERVICE_IDENTITY_PATH
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_args, **_kwargs):
+                return None
+
         def probe() -> bool:
             request = urllib.request.Request(url, headers={"Accept": "text/html", "User-Agent": "NachoBot-mus-library"})
             try:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
                 with opener.open(request, timeout=1.2) as response:
                     if response.status != 200:
                         return False
@@ -1758,15 +1764,6 @@ class NeteaseService:
                     (self.runtime_dir / "service" / "netease-service.json").unlink(missing_ok=True)
                 except OSError:
                     pass
-
-
-def _service_environment() -> dict[str, str]:
-    env = dict(os.environ)
-    for key in _NO_PROXY_KEYS:
-        env.pop(key, None)
-    env["NO_PROXY"] = "*"
-    env["no_proxy"] = "*"
-    return env
 
 
 def _port_open(host: str, port: int) -> bool:

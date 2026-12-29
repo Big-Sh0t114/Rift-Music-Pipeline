@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from ..scripts.proxy_env import proxy_for_url
 from ..settings import (
     PipelineError,
     SelectionRequired,
@@ -98,7 +99,8 @@ class NeteaseProvider:
             except ImportError:
                 raise PipelineError("provider_runtime_missing", "The music runtime HTTP dependency is unavailable.") from None
             timeout = aiohttp.ClientTimeout(total=20, connect=5, sock_read=12)
-            self._session = aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.DummyCookieJar())
+            # Local API calls carrying the login cookie always stay on loopback.
+            self._session = aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.DummyCookieJar(), trust_env=False)
         return self._session
 
     async def check_account_ready(self) -> None:
@@ -348,7 +350,9 @@ class NeteaseProvider:
             prefix = bytearray()
             headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "audio/*,*/*;q=0.8"}
             while True:
-                async with session.get(current, headers=headers, allow_redirects=False, timeout=timeout) as response:
+                async with session.get(
+                    current, headers=headers, allow_redirects=False, timeout=timeout, proxy=proxy_for_url(current),
+                ) as response:
                     if response.status in {301, 302, 303, 307, 308}:
                         if redirects >= 3:
                             raise PipelineError("download_redirect_limit", "The Netease audio link redirected too many times.")

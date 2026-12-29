@@ -14,6 +14,12 @@ Both BAT launchers use the system uv to create an isolated environment from `req
 
 The batch entry point uses `serve --interactive --prepare`. For manual provisioning, use the commands below. Plain `serve` skips installation.
 
+### Download proxies
+
+Set `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` in the environment that starts the launcher. A scheme-specific setting takes priority over `ALL_PROXY`. Use an HTTP proxy URL such as `http://127.0.0.1:7890` for HTTPS tunneling. Both launchers, dependency installation, model preparation and external service requests inherit these settings. Restart the launcher and the managed API to pick up changes.
+
+Existing `NO_PROXY` entries are preserved. Local API calls, QR polling and health checks use direct loopback connections. A user-supplied `NO_PROXY=*` disables proxying for all hosts.
+
 ### Automatic device selection
 
 On memory-constrained CPU hosts, set `cpu_low_memory = true` under `[runtime]` and restart the service. This opt-in setting applies when the selected device is CPU, including through `auto`.
